@@ -1,0 +1,153 @@
+# Lull: build plan
+
+Lull is a small, quiet browser for Windows. It ports the design and features of
+Search (the Mac browser by Office Commun, MIT licensed) and is tuned to use as
+little RAM as possible.
+
+This file is the working plan. Claude Code should follow it milestone by
+milestone, building and running each milestone on the Windows laptop before
+moving on.
+
+## Ground rules
+
+- **Name and branding.** The app is called Lull. Do not use the name "Search" or
+  Search's app icon anywhere user facing. Office Commun reserves both.
+- **Licence.** Lull is MIT. Any code, block rules, scripts or design taken from
+  Search keep its MIT notice in `LICENSE-Search`, shipped next to the exe.
+- **Crate name.** `lull-browser` (the name `lull` is taken on crates.io).
+  The binary is `lull.exe`.
+- **Default search engine.** Google, switchable in settings (Bing, DuckDuckGo,
+  Brave Search, custom URL).
+- **References.**
+  - Search for Mac source (behaviour, shortcuts, block rules, reader script,
+    sync file format)
+  - aidma123/Search-Windows-Port (WPF + WebView2, low RAM tricks)
+  - Topurrra/searchwin (WinUI 3 + WebView2, sleeping tabs via suspend)
+  - Oriel (feature parity reference, folder sync compatible with Search)
+
+## Targets
+
+- Windows 10 and Windows 11
+- x64 and ARM64 (native builds for both)
+- Engine: the system Microsoft Edge WebView2 runtime. Nothing bundled.
+- Windows only for v1, but keep all WebView2 code behind an `engine` module so a
+  Linux backend (WebKitGTK) can be added later.
+
+## Stack
+
+- Rust (stable), `windows` crate, `webview2-com`
+- One shared `CoreWebView2Environment` for every tab and for the UI, so there is
+  only one set of browser processes
+- Browser UI (sidebar, address field, Ctrl+K switcher, settings) is a small local
+  HTML/CSS/JS page hosted in its own WebView2 in the same environment, served via
+  `SetVirtualHostNameToFolderMapping`. It talks to Rust through `postMessage`.
+- Storage: small JSON files in `%LOCALAPPDATA%\Lull\`
+- Passwords: saved by WebView2, protected by the Windows account
+- Ad blocking: Brave's `adblock` crate (adblock-rust)
+- Build tooling: `cargo`, GitHub Actions, installer via WiX or Inno Setup
+
+## RAM strategy (balanced)
+
+1. **Lazy restore.** Tabs from the last session come back as title + URL only.
+   No WebView2 is created until the tab is clicked.
+2. **Background memory target.** When a tab leaves the foreground, set its
+   `MemoryUsageTargetLevel` to Low.
+3. **Sleeping tabs.** After 30 minutes in the background, call
+   `TrySuspendAsync`. If a suspended tab gets evicted later, fall back to
+   destroying the WebView2 and keeping only URL + scroll position.
+4. **Never sleep** tabs that are playing audio, pinned tabs the user marks as
+   "keep awake", or the visible tabs of a split view.
+5. **Browser flags** passed through `AdditionalBrowserArguments`:
+   `--process-per-site` and `--enable-low-end-device-mode`.
+6. **Settings** expose the sleep timer (5 min to never) for people who want it
+   more or less aggressive.
+7. **Measure it.** Add a hidden `lull://memory` page that lists private MB per
+   WebView2 process, so every milestone can be compared against Search ports.
+
+Target: empty window under 60 MB private memory total, and noticeably less than
+aidma123's port with the same 6 tabs open.
+
+## Features for v1 (everything Search has, except iCloud)
+
+### Tabs and layout
+- Tabs down the side or across the top (toggle, Ctrl+Shift+S)
+- Sidebar fold (collapse to icons)
+- Pinned tabs and folders
+- Spaces: separate tab sets, switch with Alt+1 to Alt+9, optional separate
+  profile (cookies) per space
+- Ctrl+K: fuzzy search open and pinned tabs
+- Reopen closed tab, duplicate tab, copy clean link (tracking params stripped)
+- Same keyboard shortcuts as Search, with Ctrl where the Mac uses Cmd
+
+### Address field
+- One field for addresses and searches, completed from history and bookmarks
+- No toolbar, no start page, no account
+
+### Page tools
+- Split view (two tabs side by side, draggable divider)
+- Reading mode using Search's extraction script
+- Floating video (picture in picture)
+- Hide page elements per site (point and click), remembered per site
+- Private tabs (separate in-memory profile, nothing saved)
+- Find in page
+
+### Ad and tracker blocking
+- Default: Search's own block rules
+- Optional in settings: EasyList, EasyPrivacy and uBlock Origin lists through
+  adblock-rust
+- Network blocking via `WebResourceRequested`, cosmetic hiding via injected CSS
+- Per-site pause toggle
+
+### Import
+- Bookmarks, history and passwords from Arc, Chrome, Edge, Brave, Opera, Vivaldi
+  and Firefox where the data is readable; otherwise from exported files
+
+### Sync
+- No iCloud
+- Folder sync: the user picks a folder (OneDrive, Dropbox, Google Drive).
+  Spaces, pins, bookmarks and settings sync. Use Search's file format where
+  possible so a Mac running Search can read the same folder.
+
+### Extensions
+- Load unpacked extensions through WebView2's browser extension API
+  (`AreBrowserExtensionsEnabled`, `AddBrowserExtensionAsync`)
+- **Extension converter** (Lull specific):
+  1. User pastes a Chrome Web Store link or extension ID, or drops a `.crx`/zip
+  2. Lull downloads the CRX, strips the header and unpacks it to
+     `%LOCALAPPDATA%\Lull\Extensions\<id>\`
+  3. It reads `manifest.json` and checks every permission and API against what
+     WebView2 supports
+  4. It shows a report: works, works with limits, will not work
+  5. It patches what it safely can (for example removes unsupported optional
+     keys) and loads the extension
+  6. An extensions page lists installed ones with enable, disable, remove and
+     "check for update"
+
+## Milestones
+
+Each milestone ends with: build for x64, run on the laptop, check `lull://memory`,
+commit, tag.
+
+| # | Milestone | Done when |
+|---|---|---|
+| 0 | Skeleton | A Rust window opens one WebView2 tab at google.com |
+| 1 | Tabs and UI | Sidebar/top tabs, address field, new/close/switch tabs, session restore with lazy tabs |
+| 2 | RAM | Memory target, sleeping tabs, flags, `lull://memory` page, settings for sleep timer |
+| 3 | Ad blocking | Search's rules on by default, uBO lists optional, per-site pause |
+| 4 | Core Search features | Spaces, pins, folders, Ctrl+K, split view, reader, floating video, element hiding, private tabs |
+| 5 | Data | Import from other browsers, folder sync, passwords |
+| 6 | Extensions | Unpacked loading plus the converter and its report |
+| 7 | Release | ARM64 build, installer, auto update, GitHub Actions, README, licences |
+
+Later: code signing (removes the SmartScreen warning), winget and Scoop
+packages, Linux backend.
+
+## Setup on the laptop
+
+1. Install Rust: `winget install Rustlang.Rustup`, then `rustup default stable`
+2. Add the ARM64 target: `rustup target add aarch64-pc-windows-msvc`
+3. Install Visual Studio Build Tools with the "Desktop development with C++"
+   workload (MSVC + Windows SDK)
+4. Confirm the WebView2 runtime is installed (it is on Windows 11 by default)
+5. Install Git and Claude Code, clone the repo, open it in Claude Code and point
+   it at this file
