@@ -124,6 +124,17 @@ aidma123's port with the same 6 tabs open.
      keys) and loads the extension
   6. An extensions page lists installed ones with enable, disable, remove and
      "check for update"
+- **Firefox extensions** (added 2026-12-09): the same converter takes a Firefox
+  add-on (an addons.mozilla.org link or a dropped `.xpi`):
+  1. Lull downloads the `.xpi` (a plain zip) and unpacks it next to the
+     Chrome ones
+  2. It rewrites `manifest.json` into Chrome's form: drops
+     `browser_specific_settings`, turns Firefox's background scripts into what
+     WebView2 runs, and maps keys that differ
+  3. It adds a small shim so Firefox's promise-based `browser.*` calls run on
+     Chrome's `chrome.*`
+  4. The report also marks Firefox-only APIs (for example `sidebarAction`,
+     `proxy`, blocking `webRequest`) as "will not work"
 
 ## Milestones
 
@@ -138,7 +149,7 @@ commit, tag.
 | 3 | Ad blocking | Search's rules on by default, uBO lists optional, per-site pause |
 | 4 | Core Search features | Spaces, pins, folders, Ctrl+K, split view, reader, floating video, element hiding, private tabs |
 | 5 | Data | Import from other browsers, folder sync, passwords |
-| 6 | Extensions | Unpacked loading plus the converter and its report |
+| 6 | Extensions | Unpacked loading plus the converter and its report, for Chrome and Firefox extensions |
 | 7 | Release | ARM64 build, installer, auto update, GitHub Actions, README, licences |
 
 Later: code signing (removes the SmartScreen warning), winget and Scoop
