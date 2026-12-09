@@ -25,6 +25,7 @@ mod popup;
 mod prefs;
 mod session;
 mod settings;
+mod shield;
 mod shortcuts;
 mod store;
 mod ui_files;

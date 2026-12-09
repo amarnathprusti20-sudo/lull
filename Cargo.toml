@@ -11,6 +11,8 @@ name = "lull"
 path = "src/main.rs"
 
 [dependencies]
+# Without "single-thread", so a big filter list builds off the window's thread.
+adblock = { version = "0.13.6", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 webview2-com = "0.39.1"
@@ -22,6 +24,7 @@ features = [
     "Win32_Graphics_DirectComposition",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
     "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",

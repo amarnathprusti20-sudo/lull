@@ -437,6 +437,49 @@ function renderBlank() {
   }
 }
 
+// ---- site card: what a click on the tab you're on shows under its address
+// (Search's SiteCard): the site, its connection, Copy Address and whether
+// the blocker works there. It goes when you type or use one of its lines.
+
+function siteCard() {
+  const a = active(), site = S && S.site;
+  if (!a || !site) return null;
+  const card = el('div', 'card');
+  card.addEventListener('mousedown', e => e.preventDefault());
+  const row = (title, keys, act) => {
+    const r = el('div', 'ci');
+    r.append(el('span', 'ci-t', title));
+    if (keys) r.append(el('span', 'ci-k', keys));
+    r.addEventListener('click', () => { closeField(true); act(); });
+    return r;
+  };
+  card.append(el('div', 'ch', site.name));
+  if (site.secure !== null) {
+    const c = el('div', 'ci plain' + (site.secure ? '' : ' warn'));
+    c.append(el('span', 'ci-t', site.secure ? 'Connection is secure' : 'Connection is not secure'));
+    card.append(c);
+  }
+  card.append(row('Copy Address', 'Ctrl+Shift+C', () => post({ t: 'copy', id: a.id, kind: 'address' })));
+  if (site.blocker) {
+    card.append(el('div', 'sep'));
+    const r = el('div', 'ci');
+    r.title = 'Turn off here if the site breaks; the page reloads';
+    const sw = el('span', 'switch' + (site.blocking ? ' on' : ''));
+    sw.setAttribute('role', 'switch');
+    sw.setAttribute('aria-checked', String(site.blocking));
+    sw.setAttribute('aria-label', 'Block Ads and Trackers on ' + site.blocker);
+    r.append(el('span', 'ci-t', 'Block Ads and Trackers'), sw);
+    r.addEventListener('click', () => {
+      const on = !site.blocking;
+      sw.classList.toggle('on', on);
+      post({ t: 'cardBlocker', id: a.id, on });
+      setTimeout(() => closeField(true), 150);
+    });
+    card.append(r);
+  }
+  return card;
+}
+
 // ---- blocked pop-up sign
 
 function renderChip() {
@@ -664,6 +707,7 @@ function fieldInput(f, e) {
   f.typed = v.slice(0, f.input.selectionStart === f.input.selectionEnd ? v.length : f.input.selectionStart);
   f.pick = -1;
   f.complete = !(e && e.inputType && e.inputType.startsWith('delete'));
+  if (f.kind === 'inline' || f.kind === 'line') placePop();
   if (f.kind === 'blank') post({ t: 'draft', id: S.active, has: v.length > 0 });
   if (!f.typed.trim()) { f.items = []; f.search = false; drawList(f); return; }
   f.seq = ++ui.seq;
@@ -821,12 +865,24 @@ function startLineEdit(line) {
   sendRegions();
 }
 
-/// The list under an inline or line field floats over everything.
+/// The list under an inline or line field floats over everything. Before
+/// anything is typed, the site card stands in its place.
 function placePop() {
   const pop = $('#pop');
   const f = ui.field;
-  if (!f || !(f.kind === 'inline' || f.kind === 'line') || !f.list.firstChild) {
+  if (!f || !(f.kind === 'inline' || f.kind === 'line')) {
     pop.hidden = true;
+    return;
+  }
+  if (!f.list.firstChild) {
+    const card = !f.input.value || f.input.value === (active() || {}).edit ? siteCard() : null;
+    if (!card) { pop.hidden = true; return; }
+    pop.replaceChildren(card);
+    const r = f.anchor.getBoundingClientRect();
+    pop.style.left = Math.min(r.left, innerWidth - 240 - 8) + 'px';
+    pop.style.top = (r.bottom + 6) + 'px';
+    pop.style.width = 'auto';
+    pop.hidden = false;
     return;
   }
   if (f.list.parentElement !== pop) pop.replaceChildren(f.list);
@@ -849,7 +905,8 @@ function closeField(refocusPage, quiet) {
   }
   ui.field = null;
   if (f.kind === 'float') { $('#float').hidden = true; $('#float').replaceChildren(el('div', 'cover')); }
-  if (f.kind === 'inline' && f.anchor) { f.anchor.dataset.key = ''; }
+  // The row gets its label back: fillRow leaves a row holding an input alone.
+  if (f.kind === 'inline' && f.anchor) { f.input.remove(); f.anchor.dataset.key = ''; }
   if (!quiet) post({ t: 'field', open: false });
   if (S) render();
   sendRegions();

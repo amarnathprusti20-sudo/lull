@@ -120,6 +120,20 @@ pub struct Prefs {
     pub tabs_sleep_minutes: u32,
     #[serde(rename = "start.fresh", default)]
     pub start_fresh: bool,
+    /// Block Ads and Trackers (Search's Shield), on unless switched off.
+    #[serde(default = "yes")]
+    pub shield: bool,
+    /// Sites the blocker is off for, with their subdomains.
+    #[serde(rename = "shield.paused", default)]
+    pub shield_paused: Vec<String>,
+    /// Use my own filters: the rules typed in Settings and the lists below.
+    #[serde(rename = "shield.custom", default)]
+    pub shield_custom: bool,
+    #[serde(rename = "shield.myFilters", default)]
+    pub shield_my_filters: String,
+    /// Filter subscriptions: HTTPS addresses of filter lists.
+    #[serde(rename = "shield.lists", default)]
+    pub shield_lists: Vec<String>,
 }
 
 impl Default for Prefs {
@@ -153,6 +167,25 @@ impl Prefs {
                 p.sidebar_width = p.sidebar_width.clamp(120.0, 440.0);
                 if p.tabs_sleep_minutes != 0 {
                     p.tabs_sleep_minutes = p.tabs_sleep_minutes.clamp(5, 7 * 24 * 60);
+                }
+                if key == "shield.paused" {
+                    let mut sites: Vec<String> = p
+                        .shield_paused
+                        .iter()
+                        .filter_map(|v| crate::shield::site_of(v))
+                        .collect();
+                    sites.sort();
+                    sites.dedup();
+                    p.shield_paused = sites;
+                }
+                if key == "shield.lists" {
+                    let mut lists: Vec<String> = Vec::new();
+                    for l in p.shield_lists.iter().filter_map(|v| crate::shield::custom::subscription_url(v)) {
+                        if !lists.contains(&l) {
+                            lists.push(l);
+                        }
+                    }
+                    p.shield_lists = lists;
                 }
                 if key == "search.custom" {
                     p.search_custom = crate::address::normalize_template(&p.search_custom);
@@ -191,6 +224,14 @@ mod tests {
         assert_eq!(p.tabs_new_place, "next");
         assert!(!p.address_shown);
         assert_eq!(p.tabs_sleep_minutes, 30);
+        assert!(p.shield && p.shield_paused.is_empty());
+    }
+
+    #[test]
+    fn paused_sites_cleaned() {
+        let mut p = Prefs::default();
+        assert!(p.set("shield.paused", serde_json::json!(["https://WWW.Example.com/x", "example.com", "  ", "news.example.org"])));
+        assert_eq!(p.shield_paused, vec!["example.com", "news.example.org"]);
     }
 
     #[test]

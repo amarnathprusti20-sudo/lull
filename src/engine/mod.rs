@@ -24,7 +24,7 @@ use webview2_com::{
     WebResourceRequestedEventHandler,
     Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler,
-    SourceChangedEventHandler, WebMessageReceivedEventHandler, WindowCloseRequestedEventHandler,
+    SourceChangedEventHandler, WebMessageReceivedEventHandler, ContentLoadingEventHandler, WindowCloseRequestedEventHandler,
 };
 use windows::{
     Win32::{
@@ -65,8 +65,11 @@ pub enum ViewEvent {
     Fullscreen(bool),
     /// The page asked for a new window (link with target=_blank, window.open).
     NewWindow(NewWindowRequest),
-    /// A JSON message posted by the page (UI views only).
+    /// A JSON message posted by the page (a web page's only from its top
+    /// document, and only read for the blocker's hide rules).
     Message(String),
+    /// A new document started in the view's top frame.
+    DocStart,
     /// The page's renderer went away (crash, killed).
     Crashed,
     /// A lull:// address: answer it with [`Engine::answer`].
@@ -85,6 +88,9 @@ pub enum ViewEvent {
 pub trait Sink {
     fn event(&self, id: ViewId, event: ViewEvent);
     fn key(&self, id: ViewId, key: KeyPress) -> bool;
+    /// Whether a request for `url` (of adblock request type `kind`), made by
+    /// the page at `page`, is stopped. Asked synchronously, for every request.
+    fn blocks(&self, id: ViewId, url: &str, page: &str, kind: &str) -> bool;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -135,6 +141,9 @@ pub struct View {
     comp: Option<ICoreWebView2CompositionController>,
     webview: ICoreWebView2,
     visual: Option<(IDCompositionVisual2, IDCompositionVisual2)>,
+    /// The id of the script set with [`View::set_page_script`], once
+    /// WebView2 has given it, and how many times it has been set.
+    script: Rc<std::cell::RefCell<(Option<String>, u32)>>,
 }
 
 /// A request for a lull:// page, held open until Lull answers it.
@@ -188,6 +197,8 @@ pub struct NewWindowRequest {
     pub user_initiated: bool,
     /// The width and height the page asked for (window.open's features), if any.
     pub size: Option<(u32, u32)>,
+    /// The address of the frame that asked, when WebView2 says.
+    pub frame: Option<String>,
     args: ICoreWebView2NewWindowRequestedEventArgs,
     deferral: ICoreWebView2Deferral,
     done: bool,
@@ -241,6 +252,22 @@ fn read_stream(s: &IStream) -> Vec<u8> {
 /// Keeps note of the fields typed in on a page, so a tab holding something
 /// typed and not sent isn't put to sleep (after Search's PageDrafts, see
 /// LICENSE-Search). `__lullDrafts()` says whether any still holds text.
+/// The adblock request type for a WebView2 resource context.
+fn request_kind(c: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> &'static str {
+    match c {
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT => "subdocument",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET => "stylesheet",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE => "image",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA => "media",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT => "font",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT => "script",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH => "xmlhttprequest",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET => "websocket",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING => "ping",
+        _ => "other",
+    }
+}
+
 pub const DRAFTS_SCRIPT: &str = r#"(() => {
   if (globalThis.__lullDrafts) return;
   const fields = new Set();
@@ -487,22 +514,59 @@ impl View {
             )?;
         }
 
-        Ok(Self { controller, comp, webview, visual })
+        Ok(Self { controller, comp, webview, visual, script: Rc::default() })
     }
 
     unsafe fn page_events(webview: &ICoreWebView2, id: ViewId, sink: &Rc<dyn Sink>) -> Result<()> {
         let s = sink.clone();
         let mut token = 0i64;
         unsafe {
-            webview.AddWebResourceRequestedFilter(&HSTRING::from("lull://*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
+            // Every request, from every frame and worker: lull:// pages are
+            // answered by Lull, and the blocker is asked about the rest.
+            let all = HSTRING::from("*");
+            match webview.cast::<ICoreWebView2_22>() {
+                Ok(wv22) => wv22.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                    &all,
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+                )?,
+                Err(_) => webview.AddWebResourceRequestedFilter(&all, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?,
+            }
+            // The address the main frame is on its way to: its own document
+            // request is never the blocker's to stop.
+            let heading = Rc::new(std::cell::RefCell::new(String::new()));
+            let h = heading.clone();
+            webview.add_NavigationStarting(
+                &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                    if let Some(args) = args {
+                        *h.borrow_mut() = take_string(|p| args.Uri(p));
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
             webview.add_WebResourceRequested(
-                &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                &WebResourceRequestedEventHandler::create(Box::new(move |wv, args| {
                     let Some(args) = args else { return Ok(()) };
                     let request = args.Request()?;
                     let uri = take_string(|p| request.Uri(p));
                     if uri.starts_with("lull://") {
                         let deferral = args.GetDeferral()?;
                         s.event(id, ViewEvent::Internal(InternalRequest { uri, args, deferral }));
+                        return Ok(());
+                    }
+                    let Some(wv) = wv else { return Ok(()) };
+                    let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
+                    args.ResourceContext(&mut context)?;
+                    if context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT && *heading.borrow() == uri {
+                        return Ok(());
+                    }
+                    let page = take_string(|p| wv.Source(p));
+                    if s.blocks(id, &uri, &page, request_kind(context)) {
+                        if let Ok(env) = wv.cast::<ICoreWebView2_2>().and_then(|w| w.Environment()) {
+                            let resp = env.CreateWebResourceResponse(None, 403, &HSTRING::from("Blocked"), &HSTRING::new())?;
+                            args.SetResponse(&resp)?;
+                        }
                     }
                     Ok(())
                 })),
@@ -560,6 +624,27 @@ impl View {
                 &SourceChangedEventHandler::create(Box::new(move |wv, _| {
                     if let Some(wv) = wv {
                         s.event(id, ViewEvent::SourceChanged(take_string(|p| wv.Source(p))));
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+
+            let s = sink.clone();
+            webview.add_ContentLoading(
+                &ContentLoadingEventHandler::create(Box::new(move |_, _| {
+                    s.event(id, ViewEvent::DocStart);
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+
+            let s = sink.clone();
+            webview.add_WebMessageReceived(
+                &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                    if let Some(args) = args {
+                        let json = take_string(|p| args.WebMessageAsJson(p));
+                        s.event(id, ViewEvent::Message(json));
                     }
                     Ok(())
                 })),
@@ -688,12 +773,19 @@ impl View {
                             let _ = f.Height(&mut h);
                             has.then_some((w, h))
                         });
+                        let frame = args
+                            .cast::<ICoreWebView2NewWindowRequestedEventArgs3>()
+                            .and_then(|a| a.OriginalSourceFrameInfo())
+                            .ok()
+                            .map(|f| take_string(|p| f.Source(p)))
+                            .filter(|f| !f.is_empty());
                         s.event(
                             id,
                             ViewEvent::NewWindow(NewWindowRequest {
                                 uri,
                                 user_initiated,
                                 size,
+                                frame,
                                 args,
                                 deferral,
                                 done: false,
@@ -730,6 +822,44 @@ impl View {
     /// back what memory it can. Only a hidden view can be. It wakes by
     /// Run a script in the page and hand its JSON result to `done`
     /// ("null" when it failed).
+    /// The script every new document in this view runs first, replacing the
+    /// one set before (empty: none). Pages already open keep the old one
+    /// until they load again.
+    pub fn set_page_script(&self, js: &str) {
+        let generation = {
+            let mut s = self.script.borrow_mut();
+            if let Some(old) = s.0.take() {
+                unsafe {
+                    let _ = self.webview.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(old));
+                }
+            }
+            s.1 += 1;
+            s.1
+        };
+        if js.is_empty() {
+            return;
+        }
+        let slot = self.script.clone();
+        let wv = self.webview.clone();
+        let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |hr, id| {
+            if hr.is_ok() {
+                let mut s = slot.borrow_mut();
+                if s.1 == generation {
+                    s.0 = Some(id);
+                } else {
+                    // Set again meanwhile: this one is already out of date.
+                    unsafe {
+                        let _ = wv.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id));
+                    }
+                }
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = self.webview.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(js), &handler);
+        }
+    }
+
     pub fn eval(&self, js: &str, done: impl FnOnce(String) + 'static) -> Result<()> {
         let handler = ExecuteScriptCompletedHandler::create(Box::new(move |hr, json| {
             done(if hr.is_ok() { json } else { "null".into() });

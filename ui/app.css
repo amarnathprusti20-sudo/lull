@@ -188,6 +188,20 @@ body.top.compact #strip { height: 36px; }
 #sensor { position: fixed; display: none; z-index: 4; }
 #sensor.on { display: block; }
 
+/* ---- Site card: drawn as a menu is ---- */
+#pop .card { min-width: 220px; max-width: 320px; padding: 5px; border-radius: 10px; background: var(--ground); border: 1px solid var(--hairline); box-shadow: 0 10px 30px rgba(0,0,0,.16); font-size: 13px; }
+#pop .card .ch { padding: 5px 10px 3px; font-size: 11px; font-weight: 600; color: var(--muted-ink, var(--muted)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#pop .card .ci { padding: 6px 10px; border-radius: 6px; display: flex; align-items: center; gap: 24px; white-space: nowrap; }
+#pop .card .ci:not(.plain):hover { background: var(--wash); }
+#pop .card .ci.warn .ci-t { color: #d93025; }
+#pop .card .ci-t { flex: 1; }
+#pop .card .ci-k { color: var(--muted-ink, var(--muted)); font-size: 12px; }
+#pop .card .sep { height: 1px; background: var(--hairline); margin: 4px 6px; }
+#pop .card .switch { position: relative; width: 30px; height: 18px; flex: none; border-radius: 9px; background: rgba(var(--rgb), .18); transition: background .15s; }
+#pop .card .switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.25); transition: transform .15s; }
+#pop .card .switch.on { background: #2f7bf5; }
+#pop .card .switch.on::after { transform: translateX(12px); }
+
 /* ---- Menu ---- */
 #menu { position: fixed; z-index: 10; min-width: 220px; padding: 5px; border-radius: 10px; background: var(--ground); border: 1px solid var(--hairline); box-shadow: 0 10px 30px rgba(0,0,0,.16); font-size: 13px; }
 #menu .mi { padding: 6px 10px; border-radius: 6px; white-space: nowrap; display: flex; align-items: center; gap: 8px; max-width: 380px; }

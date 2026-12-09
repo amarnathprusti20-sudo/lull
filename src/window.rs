@@ -297,6 +297,10 @@ fn mouse(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
                 if matches!((b, target), (Button::Middle, Target::Page(_))) {
                     app.last_middle = Some(std::time::Instant::now());
                 }
+                if matches!((b, target), (Button::Left | Button::Middle, Target::Page(_))) {
+                    app.last_press = Some(std::time::Instant::now());
+                    app.pressed_link = None;
+                }
             }
             Mouse::Double(_) => app.focus_target(target),
             _ => {}
@@ -530,7 +534,10 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         with_app(|app| app.save_history());
                     }
                     TIMER_SLEEP => {
-                        with_app(|app| app.sleep_sweep());
+                        with_app(|app| {
+                            app.sleep_sweep();
+                            app.filters_tick();
+                        });
                         SetTimer(Some(hwnd), TIMER_SLEEP, SLEEP_TICK, None);
                     }
                     TIMER_FOLD => {
@@ -546,6 +553,10 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 // Search's frame colour until the UI page paints over it.
                 paint_frame(hwnd, wparam);
                 LRESULT(1)
+            }
+            crate::shield::custom::WM_FILTERS => {
+                with_app(|app| app.filters_done());
+                LRESULT(0)
             }
             WM_DRAIN => {
                 drain();

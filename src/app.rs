@@ -340,6 +340,12 @@ pub struct App {
     settings: Option<SettingsWindow>,
     popups: Vec<Popup>,
     pub last_middle: Option<Instant>,
+    /// When a page last got a left or middle press (pop-unders come with one).
+    pub last_press: Option<Instant>,
+    /// The link under the last press on a page, as that page said.
+    pub pressed_link: Option<(ViewId, String)>,
+    /// Your own filters, as Settings shows them.
+    filters: crate::shield::custom::Status,
     /// Back or Forward held: which way, and where its menu goes (CSS px).
     rewind: Option<(bool, f64, f64)>,
     pub focus: Target,
@@ -349,6 +355,7 @@ pub struct App {
 impl App {
     pub fn new(hwnd: HWND) -> windows::core::Result<Self> {
         let prefs = Prefs::load();
+        crate::shield::configure(prefs.shield, &prefs.shield_paused);
         let engine = Engine::new(&store::file("WebView2"))?;
         let comp = Compositor::new(hwnd)?;
         let page_layer = comp.layer()?;
@@ -389,6 +396,9 @@ impl App {
             settings: None,
             popups: Vec::new(),
             last_middle: None,
+            last_press: None,
+            pressed_link: None,
+            filters: Default::default(),
             rewind: None,
             focus: Target::Ui,
             ui_dir,
@@ -424,6 +434,7 @@ impl App {
             }
         }
         app.layout();
+        app.filters_start(false);
         Ok(app)
     }
 
@@ -1172,6 +1183,7 @@ impl App {
                 if t.muted {
                     let _ = view.set_muted(true);
                 }
+                view.set_page_script(&crate::shield::page_script());
                 match std::mem::replace(&mut t.pending, Pending::None) {
                     Pending::Navigate(url) => {
                         let _ = view.navigate(&url);
@@ -1199,6 +1211,44 @@ impl App {
     }
 
     fn on_view_event(&mut self, id: ViewId, e: ViewEvent) {
+        // A web page's own messages: only the class and id names it uses,
+        // for your own filters' generic hide rules.
+        let page_url = self
+            .tab(id)
+            .map(|t| t.url.clone())
+            .or_else(|| self.popups.iter().find(|p| p.page_id == id).map(|p| p.url.clone()));
+        if let Some(url) = &page_url {
+            match &e {
+                ViewEvent::Message(json) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(json) {
+                        if v["t"] == "pressed" {
+                            if let Some(h) = v["h"].as_str().filter(|h| h.len() < 8192) {
+                                self.pressed_link = Some((id, h.to_string()));
+                            }
+                        } else if v["t"] == "cosmetic" {
+                            let list = |k: &str| -> Vec<String> {
+                                v[k].as_array()
+                                    .map(|a| a.iter().filter_map(|x| x.as_str()).take(5000).map(str::to_string).collect())
+                                    .unwrap_or_default()
+                            };
+                            if let Some(js) = crate::shield::custom_class_ids(url, &list("c"), &list("i")) {
+                                if let Some(v) = self.page_view(id) {
+                                    let _ = v.eval(&js, |_| {});
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                ViewEvent::DocStart => {
+                    if let (Some(js), Some(v)) = (crate::shield::custom_cosmetics(url), self.page_view(id)) {
+                        let _ = v.eval(&js, |_| {});
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         if let ViewEvent::Message(json) = e {
             if let Ok(v) = serde_json::from_str::<Value>(&json) {
                 self.on_message(id, &v);
@@ -1276,6 +1326,13 @@ impl App {
                     if let (Some((x, y)), Some(v)) = (t.scroll.take(), &t.view) {
                         let _ = v.eval(&format!("scrollTo({x}, {y})"), |_| {});
                     }
+                    // Debug builds: LULL_PROBE is a script each loaded page
+                    // runs, its answer logged, for tests on the hidden desktop.
+                    #[cfg(debug_assertions)]
+                    if let (Ok(js), Some(v)) = (std::env::var("LULL_PROBE"), &t.view) {
+                        let url = t.url.clone();
+                        let _ = v.eval(&js, move |r| dlog!("probe {url}: {r}"));
+                    }
                     let (url, title) = (t.url.clone(), t.title.clone());
                     self.history.title(&url, &title);
                 }
@@ -1319,10 +1376,79 @@ impl App {
                     self.close(id);
                 }
             }
-            ViewEvent::Message(_) | ViewEvent::Cursor(_) | ViewEvent::Internal(_) => {}
+            ViewEvent::Message(_) | ViewEvent::Cursor(_) | ViewEvent::Internal(_) | ViewEvent::DocStart => {}
         }
         self.ui_dirty = true;
         self.session_dirty = true;
+    }
+
+    /// The blocker's settings changed: every tab's pages from now on start
+    /// with the new rules. Pages already open change when they load again,
+    /// as Settings says.
+    /// Build your own filters again from the settings, fetching the lists
+    /// that are due (all of them with `force`: Update now).
+    fn filters_start(&mut self, force: bool) {
+        let on = self.prefs.shield && self.prefs.shield_custom;
+        crate::shield::custom::start(
+            crate::shield::custom::Inputs {
+                on,
+                mine: self.prefs.shield_my_filters.clone(),
+                lists: self.prefs.shield_lists.clone(),
+            },
+            force,
+            self.hwnd,
+        );
+        if on {
+            self.filters.compiling = true;
+            self.filters.trouble = None;
+        } else {
+            self.filters = Default::default();
+        }
+        self.push_prefs_to_settings();
+    }
+
+    /// The web page view `id`: a tab's or a pop-up window's.
+    fn page_view(&self, id: ViewId) -> Option<&View> {
+        self.tab(id)
+            .and_then(|t| t.view.as_ref())
+            .or_else(|| self.popups.iter().find(|p| p.page_id == id).and_then(|p| p.page.as_ref()))
+    }
+
+    /// A build of your own filters finished (WM_FILTERS).
+    pub fn filters_done(&mut self) {
+        let Some((engine, status)) = crate::shield::custom::take() else { return };
+        if let Some(engine) = engine {
+            crate::shield::set_custom(engine);
+        }
+        self.filters = status;
+        self.push_prefs_to_settings();
+    }
+
+    /// Each sleep tick: fetch the lists again once a day.
+    pub fn filters_tick(&mut self) {
+        if self.prefs.shield
+            && self.prefs.shield_custom
+            && !self.filters.refreshing
+            && !self.filters.compiling
+            && crate::shield::custom::due(&self.prefs.shield_lists)
+        {
+            self.filters_start(false);
+        }
+    }
+
+    fn shield_changed(&mut self) {
+        crate::shield::configure(self.prefs.shield, &self.prefs.shield_paused);
+        let script = crate::shield::page_script();
+        for t in &self.tabs {
+            if let Some(v) = &t.view {
+                v.set_page_script(&script);
+            }
+        }
+        for p in &self.popups {
+            if let Some(v) = &p.page {
+                v.set_page_script(&script);
+            }
+        }
     }
 
     /// A lull:// page: lull://memory, or a page saying there is none.
@@ -1438,6 +1564,27 @@ impl App {
     }
 
     fn on_new_window(&mut self, id: ViewId, req: NewWindowRequest) {
+        // Search's PopUnders: a tab for another site than the page's, the
+        // asking frame's and the pressed link's, opened by a press, is
+        // refused and shows in the tab's sign as a refused pop-up does.
+        let pressed = self.last_press.is_some_and(|t| t.elapsed().as_millis() < 1000);
+        if req.user_initiated && pressed && req.size.is_none() {
+            let link = self.pressed_link.as_ref().filter(|(v, _)| *v == id).map(|(_, h)| h.clone());
+            if let Some(t) = self.tab_mut(id) {
+                if crate::shield::active_on(&t.url)
+                    && crate::shield::pop_under(&req.uri, &t.url, req.frame.as_deref(), link.as_deref(), false)
+                {
+                    dlog!("pop-under refused: {}", req.uri);
+                    t.blocked = Some(req.uri.clone());
+                    self.ui_dirty = true;
+                    return; // dropping req cancels it
+                }
+            }
+        }
+        self.open_new_window(id, req);
+    }
+
+    fn open_new_window(&mut self, id: ViewId, req: NewWindowRequest) {
         if !req.user_initiated {
             // Pop-up without a click: blocked; the tab shows a sign to open it.
             if let Some(t) = self.tab_mut(id) {
@@ -1494,6 +1641,7 @@ impl App {
             let _ = view.navigate(&format!("https://{UI_HOST}/popup.html"));
             p.band = Some(view);
         } else {
+            view.set_page_script(&crate::shield::page_script());
             if let Some(req) = p.request.take() {
                 let _ = req.fulfill(&view);
             }
@@ -1724,9 +1872,17 @@ impl App {
                         s.door(v["a"].as_str().unwrap_or(""));
                     }
                 }
+                "filtersUpdate" => self.filters_start(true),
                 "set" => {
                     let key = v["key"].as_str().unwrap_or("");
+                    let lists_before = self.prefs.shield_lists.clone();
                     if self.prefs.set(key, v["value"].clone()) {
+                        for gone in lists_before.iter().filter(|l| !self.prefs.shield_lists.contains(l)) {
+                            crate::shield::custom::forget(gone);
+                        }
+                        if matches!(key, "shield" | "shield.custom" | "shield.myFilters" | "shield.lists") {
+                            self.filters_start(false);
+                        }
                         self.prefs.save();
                         // Hide the column: it folds now (and comes out when
                         // turned off); back to the column, it rests that way.
@@ -1737,6 +1893,9 @@ impl App {
                                 self.animate_next = key == "sidebar.hides";
                                 self.session_dirty = true;
                             }
+                        }
+                        if key.starts_with("shield") {
+                            self.shield_changed();
                         }
                         if key == "look" {
                             if let Some(ui) = &self.ui {
@@ -1881,6 +2040,28 @@ impl App {
                     }
                 }
             }
+            "cardBlocker" => {
+                // The card's Block Ads and Trackers line: the setting for the
+                // site and its subdomains, then the page loads again with it.
+                let on = v["on"].as_bool().unwrap_or(true);
+                let Some(url) = self.tab(id).map(|t| t.url.clone()) else { return };
+                let Some(host) = crate::shield::site_of(&url) else { return };
+                let mut sites = self.prefs.shield_paused.clone();
+                if on {
+                    let h = crate::shield::host_of(&url).unwrap_or(host.clone());
+                    sites.retain(|p| !(h == *p || (p.contains('.') && h.ends_with(&format!(".{p}")))) && *p != host);
+                } else {
+                    sites.push(host);
+                }
+                if self.prefs.set("shield.paused", json!(sites)) {
+                    self.prefs.save();
+                    self.shield_changed();
+                    self.push_prefs_to_settings();
+                }
+                if let Some(v) = self.tab(id).and_then(|t| t.view.as_ref()) {
+                    let _ = v.reload();
+                }
+            }
             "openBlocked" => {
                 let url = self.tab_mut(id).and_then(|t| t.blocked.take());
                 if let Some(url) = url {
@@ -1953,8 +2134,33 @@ impl App {
         if let Some(s) = &self.settings {
             let engines: Vec<Value> =
                 address::ENGINES.iter().map(|e| json!({"key": e.0, "name": e.1})).collect();
-            s.post(&json!({"t": "prefs", "prefs": self.prefs, "engines": engines}).to_string());
+            s.post(&json!({"t": "prefs", "prefs": self.prefs, "engines": engines, "filters": self.filters}).to_string());
         }
+    }
+
+    /// What the site card says about a tab's page: the site as a person says
+    /// it, whether the connection is private (null: not a web page), and the
+    /// host the blocker line is about with whether blocking is on there
+    /// (null: no blocker line).
+    fn site_card(&self, t: &Tab) -> Option<Value> {
+        if t.url.is_empty() || t.blank() {
+            return None;
+        }
+        let lower = t.url.to_ascii_lowercase();
+        let web = lower.starts_with("http://") || lower.starts_with("https://");
+        let name = match crate::shield::host_of(&t.url) {
+            Some(h) if web => h.strip_prefix("www.").map(str::to_string).unwrap_or(h),
+            _ if lower.starts_with("file:") => "File".to_string(),
+            _ => t.url.split(':').next().unwrap_or("").to_string(),
+        };
+        let secure = web.then(|| lower.starts_with("https://") || address::at_rest(&t.url).is_some_and(|r| !r.insecure));
+        let blocker = if web && self.prefs.shield { crate::shield::site_of(&t.url) } else { None };
+        Some(json!({
+            "name": name,
+            "secure": secure,
+            "blocker": blocker,
+            "blocking": crate::shield::active_on(&t.url),
+        }))
     }
 
     fn push_state(&self) {
@@ -2002,6 +2208,7 @@ impl App {
             "hole": {"x": hl.x as f32 / s, "y": hl.y as f32 / s, "w": hl.w as f32 / s, "h": hl.h as f32 / s},
             "engine": address::engine_name(&self.prefs.search_engine),
             "canReopen": !self.closed.is_empty(),
+            "site": active.and_then(|t| self.site_card(t)),
         });
         let _ = self.ui.as_ref().map(|ui| ui.post_json(&state.to_string()));
     }

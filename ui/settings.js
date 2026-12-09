@@ -6,7 +6,9 @@
 const wv = window.chrome && window.chrome.webview;
 const post = m => wv && wv.postMessage(m);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
-let P = null, ENGINES = [];
+let P = null, ENGINES = [], FILTERS = null;
+// What is being typed, kept across redraws.
+const typing = { site: '', list: '', mine: null };
 
 const set = (key, value) => post({ t: 'set', key, value });
 
@@ -64,6 +66,98 @@ function numberSelect(key, choices) {
   }
   s.onchange = () => set(key, Number(s.value));
   return s;
+}
+
+/// A small button, as Search's pills.
+function pill(label, act, off) {
+  const b = el('button', 'pill', label);
+  b.disabled = !!off;
+  b.onclick = act;
+  return b;
+}
+
+/// A field and its Add button, on one line under a setting.
+function adder(id, placeholder, key, add) {
+  const box = el('div', 'adder');
+  const input = el('input');
+  input.type = 'text'; input.id = id; input.placeholder = placeholder; input.spellcheck = false;
+  input.value = typing[key];
+  input.oninput = () => { typing[key] = input.value; input.classList.remove('bad'); };
+  const go = () => { if (add(input.value.trim())) { typing[key] = ''; input.value = ''; } else input.classList.add('bad'); };
+  input.onkeydown = e => { if (e.key === 'Enter') go(); };
+  box.append(input, pill('Add', go));
+  return box;
+}
+
+const siteOf = text => {
+  let v = text.trim().toLowerCase();
+  try { if (/^[a-z][a-z0-9+.-]*:\/\//.test(v)) v = new URL(v).hostname; } catch (e) { return null; }
+  v = v.replace(/^\*\./, '').replace(/^www\./, '').replace(/[/?#].*$/, '').replace(/\.$/, '');
+  return /^[a-z0-9.-]+$/.test(v) && v.includes('.') ? v : null;
+};
+
+function when(secs) {
+  return new Date(secs * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+}
+
+/// The blocker's settings: Search's Blocking group and its own filters.
+function blocking() {
+  const items = [
+    item('Block ads and trackers', 'Stops companies that only track you, and YouTube’s ads', toggle('shield')),
+  ];
+  if (!P.shield) return items;
+  const paused = P['shield.paused'] || [];
+  items.push(item('Sites it’s off for', 'Includes subdomains. Open pages change when reloaded.', null, {
+    sub: true,
+    below: adder('site', 'example.com', 'site', v => {
+      const site = siteOf(v);
+      if (!site) return false;
+      set('shield.paused', [...paused, site]);
+      return true;
+    }),
+  }));
+  for (const host of paused) {
+    const b = pill('Remove', () => set('shield.paused', paused.filter(p => p !== host)));
+    b.setAttribute('aria-label', 'Remove ' + host + ' from sites blocking is off for');
+    items.push(item(host, null, b, { sub: true }));
+  }
+  items.push(item('Use my own filters', 'Add rules and filter lists in uBlock Origin or Adblock Plus syntax.', toggle('shield.custom'), { sub: true }));
+  if (!P['shield.custom']) return items;
+
+  const saved = P['shield.myFilters'] || '';
+  if (typing.mine === null) typing.mine = saved;
+  const area = el('textarea');
+  area.id = 'mine'; area.spellcheck = false; area.value = typing.mine;
+  area.setAttribute('aria-label', 'My filters');
+  const save = pill('Save', () => set('shield.myFilters', area.value), typing.mine === saved);
+  area.oninput = () => { typing.mine = area.value; save.disabled = area.value === saved; };
+  const mine = el('div');
+  mine.append(area, el('div', 'detail', 'Enter one filter per line. Exceptions apply to custom filters only. Use Sites it’s off for to turn off all blocking for a site.'));
+  items.push(item('My filters', null, save, { sub: true, below: mine }));
+
+  const lists = P['shield.lists'] || [];
+  items.push(item('Filter subscriptions', 'Add an HTTPS filter list URL.', null, {
+    sub: true,
+    below: adder('list', 'https://example.com/filters.txt', 'list', v => {
+      if (!/^https:\/\/[^\s/@]+(\/\S*)?$/i.test(v)) return false;
+      set('shield.lists', [...lists, v]);
+      return true;
+    }),
+  }));
+  const F = FILTERS || {};
+  for (const list of lists) {
+    const [date, trouble] = (F.lists && F.lists[list]) || [];
+    const said = trouble ? (date ? trouble + '. Last updated ' + when(date) : trouble) : (date ? 'Last updated ' + when(date) : null);
+    const b = pill('Remove', () => set('shield.lists', lists.filter(l => l !== list)));
+    b.setAttribute('aria-label', 'Remove subscription ' + list);
+    const row = item(list, said, b, { sub: true });
+    row.querySelector('.title').classList.add('url');
+    items.push(row);
+  }
+  const busy = F.trouble || (F.refreshing ? 'Updating subscriptions…' : (F.compiling ? 'Preparing filters…' : null));
+  items.push(item((F.rules || 0) + ' rules, ' + (F.skipped || 0) + ' skipped', busy,
+    pill('Update now', () => post({ t: 'filtersUpdate' }), F.refreshing), { sub: true }));
+  return items;
 }
 
 function group(title, items) {
@@ -151,6 +245,7 @@ function render() {
       item('Open sized pop-ups in small windows', 'A sign-in or checkout box a site opens at its own size gets a small window, not a tab', toggle('tabs.popupWindows')),
       item('Ctrl+W closes the tab under the address field', 'Otherwise it puts the field away first', toggle('tabs.closeUnderField'), { sub: true }),
     ]),
+    group('Blocking', blocking()),
     group('Opening', [
       item('When Lull opens', 'Your last tabs come back as they were, or a new tab on its own',
         seg([[false, 'Last session'], [true, 'New tab']], !!P['start.fresh'], v => set('start.fresh', v))),
@@ -171,7 +266,10 @@ document.getElementById('band').addEventListener('dblclick', e => {
 
 wv && wv.addEventListener('message', e => {
   const m = e.data;
-  if (m.t === 'prefs') { P = m.prefs; ENGINES = m.engines; render(); }
+  if (m.t === 'prefs') {
+    if (P && P['shield.myFilters'] !== m.prefs['shield.myFilters']) typing.mine = null;
+    P = m.prefs; ENGINES = m.engines; FILTERS = m.filters; render();
+  }
   else if (m.t === 'win') {
     const b = document.querySelector('#band .door[data-a=max]');
     b.textContent = m.max ? DOOR.restore : DOOR.max;

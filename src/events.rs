@@ -107,6 +107,14 @@ impl Sink for Queue {
             None => false,
         }
     }
+
+    fn blocks(&self, _id: ViewId, url: &str, page: &str, kind: &str) -> bool {
+        let blocked = crate::shield::blocks(url, page, kind);
+        if blocked {
+            dlog!("blocked {kind} {url}");
+        }
+        blocked
+    }
 }
 
 pub fn sink() -> Rc<dyn Sink> {
