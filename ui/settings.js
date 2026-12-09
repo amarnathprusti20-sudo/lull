@@ -1,0 +1,169 @@
+// Lull Settings. Wording follows Search for Mac's own settings (MIT, see
+// LICENSE-Search), with Ctrl for Cmd. Every change is sent to Rust, which
+// saves settings.json and answers with the new values.
+'use strict';
+
+const wv = window.chrome && window.chrome.webview;
+const post = m => wv && wv.postMessage(m);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+let P = null, ENGINES = [];
+
+const set = (key, value) => post({ t: 'set', key, value });
+
+function item(title, detail, control, opts = {}) {
+  const row = el('div', 'item' + (opts.sub ? ' sub' : ''));
+  const text = el('div', 'text');
+  text.append(el('div', 'title', title));
+  if (detail) text.append(el('div', 'detail', detail));
+  if (opts.below) text.append(opts.below);
+  row.append(text);
+  if (control) row.append(control);
+  return row;
+}
+
+function toggle(key, invert) {
+  const on = invert ? !P[key] : !!P[key];
+  const b = el('button', 'switch' + (on ? ' on' : ''));
+  b.setAttribute('role', 'switch');
+  b.setAttribute('aria-checked', on);
+  b.onclick = () => set(key, invert ? on : !on);
+  return b;
+}
+
+function seg(choices, current, pick) {
+  const s = el('div', 'seg');
+  for (const [value, label] of choices) {
+    const b = el('button', value === current ? 'on' : '', label);
+    b.onclick = () => pick(value);
+    s.append(b);
+  }
+  return s;
+}
+
+function choose(key, choices) {
+  return seg(choices, P[key], v => set(key, v));
+}
+
+function engineSelect(key, withNone) {
+  const s = el('select');
+  const opts = withNone ? [['none', 'Off']] : [];
+  for (const e of ENGINES) opts.push([e.key, e.name]);
+  opts.push(['custom', 'Custom…']);
+  for (const [v, label] of opts) {
+    const o = el('option', null, label); o.value = v; if (P[key] === v) o.selected = true; s.append(o);
+  }
+  s.onchange = () => set(key, s.value);
+  return s;
+}
+
+function group(title, items) {
+  const frag = document.createDocumentFragment();
+  frag.append(el('h2', null, title));
+  const g = el('div', 'group');
+  g.append(...items.filter(Boolean));
+  frag.append(g);
+  return frag;
+}
+
+function render() {
+  const page = document.getElementById('page');
+  const focused = document.activeElement && document.activeElement.id;
+  const layout = P.sidebar ? P['sidebar.position'] : 'top';
+
+  const width = el('input');
+  width.type = 'range'; width.min = 120; width.max = 440; width.value = P['sidebar.width'];
+  const shown = el('span', 'value', Math.round(P['sidebar.width']));
+  width.oninput = () => { shown.textContent = width.value; };
+  width.onchange = () => set('sidebar.width', +width.value);
+  const widthBox = el('div'); widthBox.style.display = 'flex'; widthBox.style.alignItems = 'center'; widthBox.style.gap = '8px';
+  widthBox.append(width, shown);
+
+  const custom = el('input');
+  custom.type = 'text'; custom.id = 'custom';
+  custom.placeholder = 'https://example.com/search?q=%s';
+  custom.value = P['search.custom'];
+  custom.onchange = () => {
+    const v = custom.value.trim().replace('{searchTerms}', '%s');
+    const ok = /^https?:\/\/\S+$/.test(v) && v.includes('%s');
+    custom.classList.toggle('bad', !ok && v !== '');
+    if (ok) set('search.custom', v);
+  };
+  const usesCustom = P['search.engine'] === 'custom' || P['search.shift'] === 'custom';
+
+  page.replaceChildren(
+    group('Appearance', [
+      item('Appearance', 'Light, dark, or whatever Windows is doing. Pages follow it too',
+        choose('look', [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']])),
+      item('Tabs', 'Across the top of the window, or down a side as a column',
+        seg([['top', 'Top'], ['left', 'Left'], ['right', 'Right']], layout, v => {
+          if (v === 'top') set('sidebar', false);
+          else { set('sidebar', true); set('sidebar.position', v); }
+        })),
+      P.sidebar && item('Column width', 'Drag the column’s edge too; double-click it to reset', widthBox, { sub: true }),
+      P.sidebar && item('The page as a card', 'A little room around the page, with rounded corners', toggle('layout.cards'), { sub: true }),
+      P.sidebar && item('Hide the column until the pointer reaches the edge', 'The page takes the whole window; Ctrl+S keeps the tabs out', toggle('sidebar.hides'), { sub: true }),
+      P.sidebar && item('Roomier tabs', 'Taller rows and larger titles in the column', toggle('sidebar.roomy'), { sub: true }),
+      !P.sidebar && item('Shorter tab bar', 'Only a few points above and below the tabs, for more of the page', toggle('tabs.compact'), { sub: true }),
+      !P.sidebar && item('Back, forward and reload on the left', 'Before the tabs', toggle('toolbar.left'), { sub: true }),
+      item('Tabs show', 'A letter or the site’s icon', choose('glyph', [['icons', 'Icons'], ['letters', 'Letters']])),
+      item('Show the address on the tab you’re on', 'Its site in place of its title; the title comes back under the pointer', toggle('tabs.address')),
+      item('High contrast text', 'Tab titles in black or white, instead of soft grey', toggle('tabs.highContrast')),
+      item('Dim sleeping tabs', 'A resting tab’s title and icon fade until you go to it', toggle('tabs.sleep.dim')),
+    ]),
+    group('Buttons', [
+      item('Back', null, toggle('helm.back.hidden', true)),
+      item('Forward', null, toggle('helm.forward.hidden', true)),
+      item('Reload', 'Untick any you reach with the keys: the tabs get the room', toggle('helm.reload.hidden', true)),
+      P.sidebar && item('New tab under the tabs', null, toggle('column.newTab.hidden', true)),
+    ]),
+    group('Address', [
+      item('Always show the address bar', 'The page’s full address, always in sight to type in', toggle('address.shown')),
+      P['address.shown'] && P.sidebar && P['layout.cards'] && item('Address bar position', 'With the tabs down a side',
+        choose('address.place', [['side', 'In the column'], ['page', 'Above the page']]), { sub: true }),
+      P['address.shown'] && !P.sidebar && item('Address width', 'Before the tabs across the top',
+        choose('address.width', [['small', 'Small'], ['medium', 'Medium']]), { sub: true }),
+    ]),
+    group('Search', [
+      item('Search with', 'Where words that aren’t an address go', engineSelect('search.engine', false)),
+      item('Shift+Enter searches with', 'Off: Shift+Enter does what Enter does', engineSelect('search.shift', true)),
+      usesCustom && item('Custom search address', 'Put %s where the words go', null, { sub: true, below: custom }),
+    ]),
+    group('Tabs', [
+      item('New tab position', 'Where a link or Ctrl+T’s new tab goes in the row',
+        choose('tabs.newPlace', [['next', 'After current'], ['top', P.sidebar ? 'Top' : 'Leftmost'], ['end', P.sidebar ? 'Bottom' : 'Rightmost']])),
+      P['tabs.newPlace'] === 'next' && item('Ctrl+T opens after current too', 'Ctrl+T’s new tab goes right after the tab you’re on, as a Ctrl-clicked link does', toggle('tabs.newAfterCurrent'), { sub: true }),
+      item('Ctrl+T always opens another tab', 'Even with an empty new tab open', toggle('tabs.newEveryTime'), { sub: true }),
+      item('Closing a tab goes back to the one before', 'Otherwise you land on the tab beside it', toggle('tabs.closeGoesBack')),
+      item('Keep the window when its last tab closes', 'Ctrl+W on the last, empty tab leaves it; Ctrl+Shift+W closes the window', toggle('tabs.keepWindow')),
+      item('Close the window with its last page', 'Ctrl+W on the only page closes the window instead of leaving an empty tab', toggle('tabs.closeWindowWithPage'), { sub: true }),
+      item('Open sized pop-ups in small windows', 'A sign-in or checkout box a site opens at its own size gets a small window, not a tab', toggle('tabs.popupWindows')),
+      item('Ctrl+W closes the tab under the address field', 'Otherwise it puts the field away first', toggle('tabs.closeUnderField'), { sub: true }),
+    ]),
+    group('Opening', [
+      item('When Lull opens', 'Your last tabs come back as they were, or a new tab on its own',
+        seg([[false, 'Last session'], [true, 'New tab']], !!P['start.fresh'], v => set('start.fresh', v))),
+    ]),
+  );
+  if (focused) { const f = document.getElementById(focused); if (f) f.focus(); }
+}
+
+// The title band's doors: Rust minimises, maximises or closes the window.
+const DOOR = { min: '', max: '', restore: '', close: '' };
+for (const b of document.querySelectorAll('#band .door')) {
+  b.textContent = DOOR[b.dataset.a];
+  b.onclick = () => post({ t: 'win', a: b.dataset.a });
+}
+document.getElementById('band').addEventListener('dblclick', e => {
+  if (!e.target.closest('.door')) post({ t: 'win', a: 'max' });
+});
+
+wv && wv.addEventListener('message', e => {
+  const m = e.data;
+  if (m.t === 'prefs') { P = m.prefs; ENGINES = m.engines; render(); }
+  else if (m.t === 'win') {
+    const b = document.querySelector('#band .door[data-a=max]');
+    b.textContent = m.max ? DOOR.restore : DOOR.max;
+    b.title = m.max ? 'Restore' : 'Maximise';
+  }
+});
+post({ t: 'ready' });

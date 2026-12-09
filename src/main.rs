@@ -1,31 +1,44 @@
 #![windows_subsystem = "windows"]
 
-//! Lull: Milestone 0. One native window hosting one WebView2 tab.
+//! Lull: a small, quiet, low-RAM browser for Windows. See PLAN.md.
 
+/// Debug builds only: append a line to %LOCALAPPDATA%\Lull\debug.log.
+macro_rules! dlog {
+    ($($t:tt)*) => {
+        if cfg!(debug_assertions) {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::store::file("debug.log")) {
+                let _ = writeln!(f, $($t)*);
+            }
+        }
+    };
+}
+
+mod address;
+mod app;
+mod clip;
 mod engine;
-
-use std::cell::RefCell;
+mod events;
+mod history;
+mod popup;
+mod prefs;
+mod session;
+mod settings;
+mod shortcuts;
+mod store;
+mod ui_files;
+mod window;
 
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-        System::{
-            Com::{COINIT_APARTMENTTHREADED, CoInitializeEx},
-            LibraryLoader::GetModuleHandleW,
-        },
+        System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx},
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
-            WindowsAndMessaging::*,
+            WindowsAndMessaging::{DispatchMessageW, GetMessageW, MSG, SW_SHOW, ShowWindow, TranslateMessage, IsWindowVisible},
         },
     },
-    core::{Result, w},
+    core::Result,
 };
-
-const START_URL: &str = "https://www.google.com/";
-
-thread_local! {
-    static TAB: RefCell<Option<engine::Tab>> = const { RefCell::new(None) };
-}
 
 fn main() -> Result<()> {
     unsafe {
@@ -33,72 +46,21 @@ fn main() -> Result<()> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
-    let hwnd = create_main_window()?;
-
-    let env = engine::Engine::new()?;
-    let tab = env.create_tab(hwnd)?;
-    tab.fit_to(hwnd)?;
-    tab.navigate(START_URL)?;
-    TAB.with(|t| *t.borrow_mut() = Some(tab));
+    let hwnd = window::create()?;
+    events::set_window(hwnd);
+    let app = app::App::new(hwnd)?;
+    window::set_dark(hwnd, &app.prefs.look);
+    window::start(app);
 
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
-
-    TAB.with(|t| t.borrow_mut().take());
     Ok(())
-}
-
-fn create_main_window() -> Result<HWND> {
-    unsafe {
-        let instance = GetModuleHandleW(None)?;
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(window_proc),
-            hInstance: instance.into(),
-            lpszClassName: w!("LullMainWindow"),
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            ..Default::default()
-        };
-        RegisterClassW(&class);
-
-        CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            w!("LullMainWindow"),
-            w!("Lull"),
-            WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            1280,
-            800,
-            None,
-            None,
-            Some(instance.into()),
-            None,
-        )
-    }
-}
-
-extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match msg {
-        WM_SIZE => {
-            TAB.with(|t| {
-                if let Ok(t) = t.try_borrow() {
-                    if let Some(tab) = t.as_ref() {
-                        let _ = tab.fit_to(hwnd);
-                    }
-                }
-            });
-            LRESULT(0)
-        }
-        WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
-            LRESULT(0)
-        }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
 }

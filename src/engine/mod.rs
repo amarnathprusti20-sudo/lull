@@ -1,55 +1,200 @@
 //! Engine layer. Every WebView2 call lives here so another backend
 //! (for example WebKitGTK on Linux) can be added later behind the same API.
+//!
+//! The rest of the app sees:
+//! - [`Engine`]: one shared browser environment (one set of browser processes).
+//! - [`View`]: one web view (a tab, the UI page, or the settings page).
+//! - [`ViewEvent`]: what a view reports back, delivered through a [`Sink`].
+//! - [`Compositor`] / [`Layer`]: where visually hosted views are drawn.
 
-use std::{path::PathBuf, sync::mpsc};
+mod compose;
 
+use std::{path::Path, rc::Rc, sync::mpsc};
+
+pub use compose::{Compositor, Layer};
 use webview2_com::{
-    CoTaskMemPWSTR, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler,
-    Microsoft::Web::WebView2::Win32::{
-        CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
-        ICoreWebView2Environment,
-    },
+    AcceleratorKeyPressedEventHandler, CallDevToolsProtocolMethodCompletedHandler,
+    ContainsFullScreenElementChangedEventHandler, CursorChangedEventHandler,
+    CoTaskMemPWSTR, CreateCoreWebView2CompositionControllerCompletedHandler,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    DocumentTitleChangedEventHandler, FaviconChangedEventHandler, GetFaviconCompletedHandler,
+    HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
+    ExecuteScriptCompletedHandler, LaunchingExternalUriSchemeEventHandler,
+    Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler,
+    SourceChangedEventHandler, WebMessageReceivedEventHandler, WindowCloseRequestedEventHandler,
 };
 use windows::{
     Win32::{
-        Foundation::{E_POINTER, HWND, RECT},
-        UI::WindowsAndMessaging::GetClientRect,
+        Foundation::{E_POINTER, HWND, POINT, RECT},
+        Graphics::DirectComposition::IDCompositionVisual2,
+        System::Com::{IStream, STREAM_SEEK_SET},
+        UI::{
+            Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT},
+            WindowsAndMessaging::HCURSOR,
+        },
     },
-    core::{Error, HSTRING, Result},
+    core::{BOOL, Error, HSTRING, Interface, PWSTR, Result},
 };
 
-/// One shared WebView2 environment, so every tab shares one set of browser processes.
+pub type ViewId = u64;
+
+/// Pages the UI and settings views may show. Anything else is refused.
+pub const UI_ORIGIN: &str = "https://lull.example/";
+
+/// A key press seen while a view had focus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyPress {
+    pub vk: u32,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+/// Something a view reports back to the app.
+pub enum ViewEvent {
+    TitleChanged(String),
+    SourceChanged(String),
+    Loading(bool),
+    History { back: bool, forward: bool },
+    /// The site's icon changed; `png` is the icon itself when it could be read.
+    Favicon { uri: String, png: Option<Vec<u8>> },
+    Audio(bool),
+    Fullscreen(bool),
+    /// The page asked for a new window (link with target=_blank, window.open).
+    NewWindow(NewWindowRequest),
+    /// A JSON message posted by the page (UI views only).
+    Message(String),
+    /// The page's renderer went away (crash, killed).
+    Crashed,
+    /// The page called window.close().
+    CloseRequested,
+    /// The pointer shape the view wants (visually hosted views).
+    Cursor(HCURSOR),
+    /// The tab's back/forward list, as DevTools' Page.getNavigationHistory
+    /// JSON, asked for with [`View::nav_list`].
+    NavList(String),
+}
+
+/// Receives events from every view. For key presses the return value says
+/// whether the app used the key (then the page never sees it).
+pub trait Sink {
+    fn event(&self, id: ViewId, event: ViewEvent);
+    fn key(&self, id: ViewId, key: KeyPress) -> bool;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ViewKind {
+    /// A web page tab.
+    Page,
+    /// Lull's own pages (UI, settings): get web messages, stay on UI_ORIGIN,
+    /// no context menu or zoom.
+    Ui,
+}
+
+/// Where a view is drawn.
+pub enum Host {
+    /// Into a DirectComposition visual inside `layer` (main window).
+    Visual(IDCompositionVisual2, IDCompositionVisual2),
+    /// As a child window of the parent (settings window).
+    Window,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Button {
+    Left,
+    Right,
+    Middle,
+    X(u16),
+}
+
+/// Mouse input forwarded to a visually hosted view.
+#[derive(Clone, Copy, Debug)]
+pub enum Mouse {
+    Move,
+    Down(Button),
+    Up(Button),
+    Double(Button),
+    Wheel(i16),
+    HWheel(i16),
+    Leave,
+}
+
+/// One shared WebView2 environment, so every view shares one set of browser processes.
 pub struct Engine {
     env: ICoreWebView2Environment,
 }
 
-/// One browser tab: a WebView2 controller hosted in a parent window.
-pub struct Tab {
+/// One web view.
+pub struct View {
     controller: ICoreWebView2Controller,
+    comp: Option<ICoreWebView2CompositionController>,
     webview: ICoreWebView2,
+    visual: Option<(IDCompositionVisual2, IDCompositionVisual2)>,
 }
 
-fn to_win(e: webview2_com::Error) -> Error {
+/// A pending request from a page to open a new window. Either hand it a new
+/// view with [`NewWindowRequest::fulfill`] or drop it to cancel the popup.
+pub struct NewWindowRequest {
+    pub uri: String,
+    pub user_initiated: bool,
+    /// The width and height the page asked for (window.open's features), if any.
+    pub size: Option<(u32, u32)>,
+    args: ICoreWebView2NewWindowRequestedEventArgs,
+    deferral: ICoreWebView2Deferral,
+    done: bool,
+}
+
+fn win_err(e: webview2_com::Error) -> Error {
     match e {
         webview2_com::Error::WindowsError(e) => e,
         other => Error::new(E_POINTER, format!("{other:?}")),
     }
 }
 
-/// `%LOCALAPPDATA%\Lull\WebView2`: profile data stays out of the exe folder.
-fn user_data_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("Lull").join("WebView2")
+fn take_string(get: impl FnOnce(*mut PWSTR) -> Result<()>) -> String {
+    let mut s = PWSTR::null();
+    if get(&mut s).is_ok() && !s.is_null() {
+        CoTaskMemPWSTR::from(s).to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn take_bool(get: impl FnOnce(*mut BOOL) -> Result<()>) -> bool {
+    let mut b = BOOL(0);
+    get(&mut b).is_ok() && b.as_bool()
+}
+
+fn key_down(vk: u16) -> bool {
+    unsafe { GetKeyState(vk as i32) < 0 }
+}
+
+fn read_stream(s: &IStream) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    unsafe {
+        let _ = s.Seek(0, STREAM_SEEK_SET, None);
+        loop {
+            let mut read = 0u32;
+            let hr = s.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut read));
+            if hr.is_err() || read == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..read as usize]);
+            if out.len() > 1 << 20 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 impl Engine {
-    pub fn new() -> Result<Self> {
-        let data_dir = user_data_dir();
-        let _ = std::fs::create_dir_all(&data_dir);
-        let data_dir = HSTRING::from(data_dir.as_os_str());
+    /// Create the shared environment. Blocks (pumping messages) until ready.
+    pub fn new(user_data_dir: &Path) -> Result<Self> {
+        let _ = std::fs::create_dir_all(user_data_dir);
+        let data_dir = HSTRING::from(user_data_dir.as_os_str());
 
         let (tx, rx) = mpsc::channel();
         CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
@@ -59,63 +204,557 @@ impl Engine {
             }),
             Box::new(move |hr, env| {
                 hr?;
-                tx.send(env.ok_or_else(|| Error::from(E_POINTER)))
-                    .expect("send environment");
+                let _ = tx.send(env.ok_or_else(|| Error::from(E_POINTER)));
                 Ok(())
             }),
         )
-        .map_err(to_win)?;
+        .map_err(win_err)?;
 
         let env = rx.recv().map_err(|_| Error::from(E_POINTER))??;
         Ok(Self { env })
     }
 
-    pub fn create_tab(&self, parent: HWND) -> Result<Tab> {
-        let env = self.env.clone();
-        let (tx, rx) = mpsc::channel();
-        CreateCoreWebView2ControllerCompletedHandler::wait_for_async_operation(
-            Box::new(move |handler| unsafe {
-                env.CreateCoreWebView2Controller(parent, &handler)
-                    .map_err(webview2_com::Error::WindowsError)
-            }),
-            Box::new(move |hr, controller| {
-                hr?;
-                tx.send(controller.ok_or_else(|| Error::from(E_POINTER)))
-                    .expect("send controller");
-                Ok(())
-            }),
-        )
-        .map_err(to_win)?;
-
-        let controller = rx.recv().map_err(|_| Error::from(E_POINTER))??;
-        let webview = unsafe {
-            controller.SetIsVisible(true)?;
-            controller.CoreWebView2()?
-        };
-        Ok(Tab { controller, webview })
-    }
-}
-
-impl Tab {
-    pub fn navigate(&self, url: &str) -> Result<()> {
-        let url = CoTaskMemPWSTR::from(url);
-        unsafe { self.webview.Navigate(*url.as_ref().as_pcwstr()) }
-    }
-
-    /// Resize the tab to fill its parent's client area.
-    pub fn fit_to(&self, parent: HWND) -> Result<()> {
-        let mut rect = RECT::default();
-        unsafe {
-            GetClientRect(parent, &mut rect)?;
-            self.controller.SetBounds(rect)
+    /// Start creating a view. `done` runs later, from the message loop, once
+    /// the view exists. The view starts hidden.
+    pub fn create_view(
+        &self,
+        parent: HWND,
+        id: ViewId,
+        kind: ViewKind,
+        host: Host,
+        sink: Rc<dyn Sink>,
+        done: impl FnOnce(Result<View>) + 'static,
+    ) -> Result<()> {
+        match host {
+            Host::Visual(visual, layer) => {
+                let env3: ICoreWebView2Environment3 = self.env.cast()?;
+                let handler = CreateCoreWebView2CompositionControllerCompletedHandler::create(
+                    Box::new(move |hr, comp| {
+                        let result = hr
+                            .and_then(|_| comp.ok_or_else(|| Error::from(E_POINTER)))
+                            .and_then(|comp| {
+                                unsafe { comp.SetRootVisualTarget(&visual)? };
+                                let controller = comp.cast()?;
+                                View::setup(controller, Some(comp), Some((visual, layer)), id, kind, sink)
+                            });
+                        done(result);
+                        Ok(())
+                    }),
+                );
+                unsafe { env3.CreateCoreWebView2CompositionController(parent, &handler) }
+            }
+            Host::Window => {
+                let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+                    move |hr, controller| {
+                        let result = hr
+                            .and_then(|_| controller.ok_or_else(|| Error::from(E_POINTER)))
+                            .and_then(|c| View::setup(c, None, None, id, kind, sink));
+                        done(result);
+                        Ok(())
+                    },
+                ));
+                unsafe { self.env.CreateCoreWebView2Controller(parent, &handler) }
+            }
         }
     }
 }
 
-impl Drop for Tab {
+impl View {
+    fn setup(
+        controller: ICoreWebView2Controller,
+        comp: Option<ICoreWebView2CompositionController>,
+        visual: Option<(IDCompositionVisual2, IDCompositionVisual2)>,
+        id: ViewId,
+        kind: ViewKind,
+        sink: Rc<dyn Sink>,
+    ) -> Result<Self> {
+        let webview = unsafe { controller.CoreWebView2()? };
+        let mut token = 0i64;
+
+        unsafe {
+            controller.SetIsVisible(false)?;
+            let settings = webview.Settings()?;
+
+            if kind == ViewKind::Ui {
+                settings.SetAreDefaultContextMenusEnabled(false)?;
+                settings.SetIsZoomControlEnabled(false)?;
+                settings.SetIsStatusBarEnabled(false)?;
+                settings.SetAreDevToolsEnabled(cfg!(debug_assertions))?;
+                // Transparent where the UI page draws nothing: the page card shows through.
+                if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
+                    let _ = c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 0, R: 0, G: 0, B: 0 });
+                }
+                // A windowed UI page (Settings) draws its own title band:
+                // `app-region: drag` in its CSS moves the window.
+                if comp.is_none() {
+                    if let Ok(s9) = settings.cast::<ICoreWebView2Settings9>() {
+                        let _ = s9.SetIsNonClientRegionSupportEnabled(true);
+                    }
+                }
+
+                let s = sink.clone();
+                webview.add_WebMessageReceived(
+                    &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                        if let Some(args) = args {
+                            let json = take_string(|p| args.WebMessageAsJson(p));
+                            s.event(id, ViewEvent::Message(json));
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )?;
+
+                // Lull's own pages never leave their origin.
+                webview.add_NavigationStarting(
+                    &NavigationStartingEventHandler::create(Box::new(|_, args| {
+                        if let Some(args) = args {
+                            let uri = take_string(|p| args.Uri(p));
+                            if !uri.starts_with(UI_ORIGIN) {
+                                args.SetCancel(true)?;
+                            }
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )?;
+            } else {
+                Self::page_events(&webview, id, &sink)?;
+            }
+
+            if let Some(comp) = &comp {
+                let s = sink.clone();
+                comp.add_CursorChanged(
+                    &CursorChangedEventHandler::create(Box::new(move |c, _| {
+                        if let Some(c) = c {
+                            let mut h = HCURSOR::default();
+                            if c.Cursor(&mut h).is_ok() && !h.is_invalid() {
+                                s.event(id, ViewEvent::Cursor(h));
+                            }
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )?;
+            }
+
+            let s = sink;
+            controller.add_AcceleratorKeyPressed(
+                &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+                    args.KeyEventKind(&mut kind)?;
+                    if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                        && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+                    {
+                        return Ok(());
+                    }
+                    let mut vk = 0u32;
+                    args.VirtualKey(&mut vk)?;
+                    let key = KeyPress {
+                        vk,
+                        ctrl: key_down(VK_CONTROL.0),
+                        shift: key_down(VK_SHIFT.0),
+                        alt: key_down(VK_MENU.0),
+                    };
+                    if s.key(id, key) {
+                        args.SetHandled(true)?;
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
+
+        Ok(Self { controller, comp, webview, visual })
+    }
+
+    unsafe fn page_events(webview: &ICoreWebView2, id: ViewId, sink: &Rc<dyn Sink>) -> Result<()> {
+        let mut token = 0i64;
+        unsafe {
+            // A clicked email or phone link goes straight to the app Windows
+            // has for it, as the original does; any other app link keeps
+            // WebView2's own "Open …?" question.
+            if let Ok(wv18) = webview.cast::<ICoreWebView2_18>() {
+                wv18.add_LaunchingExternalUriScheme(
+                    &LaunchingExternalUriSchemeEventHandler::create(Box::new(|_, args| {
+                        let Some(args) = args else { return Ok(()) };
+                        let uri = take_string(|p| args.Uri(p));
+                        let scheme = uri.split(':').next().unwrap_or("").to_ascii_lowercase();
+                        let clicked = take_bool(|b| args.IsUserInitiated(b));
+                        if clicked && (scheme == "mailto" || scheme == "tel") {
+                            args.SetCancel(true)?;
+                            windows::Win32::UI::Shell::ShellExecuteW(
+                                None,
+                                &HSTRING::from("open"),
+                                &HSTRING::from(uri),
+                                None,
+                                None,
+                                windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+                            );
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )?;
+            }
+
+            let s = sink.clone();
+            webview.add_DocumentTitleChanged(
+                &DocumentTitleChangedEventHandler::create(Box::new(move |wv, _| {
+                    if let Some(wv) = wv {
+                        s.event(id, ViewEvent::TitleChanged(take_string(|p| wv.DocumentTitle(p))));
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+
+            let s = sink.clone();
+            webview.add_SourceChanged(
+                &SourceChangedEventHandler::create(Box::new(move |wv, _| {
+                    if let Some(wv) = wv {
+                        s.event(id, ViewEvent::SourceChanged(take_string(|p| wv.Source(p))));
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+
+            let s = sink.clone();
+            webview.add_NavigationStarting(
+                &NavigationStartingEventHandler::create(Box::new(move |_, _| {
+                    s.event(id, ViewEvent::Loading(true));
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+
+            let s = sink.clone();
+            webview.add_NavigationCompleted(
+                &NavigationCompletedEventHandler::create(Box::new(move |_, _| {
+                    s.event(id, ViewEvent::Loading(false));
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+
+            let s = sink.clone();
+            webview.add_HistoryChanged(
+                &HistoryChangedEventHandler::create(Box::new(move |wv, _| {
+                    if let Some(wv) = wv {
+                        let back = take_bool(|p| wv.CanGoBack(p));
+                        let forward = take_bool(|p| wv.CanGoForward(p));
+                        s.event(id, ViewEvent::History { back, forward });
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+
+            let s = sink.clone();
+            webview.add_ContainsFullScreenElementChanged(
+                &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |wv, _| {
+                    if let Some(wv) = wv {
+                        let full = take_bool(|p| wv.ContainsFullScreenElement(p));
+                        s.event(id, ViewEvent::Fullscreen(full));
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+
+            let s = sink.clone();
+            webview.add_WindowCloseRequested(
+                &WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
+                    s.event(id, ViewEvent::CloseRequested);
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+
+            let s = sink.clone();
+            webview.add_ProcessFailed(
+                &ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                    if let Some(args) = args {
+                        let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                        args.ProcessFailedKind(&mut kind)?;
+                        if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+                            || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
+                        {
+                            s.event(id, ViewEvent::Crashed);
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+
+            if let Ok(wv8) = webview.cast::<ICoreWebView2_8>() {
+                let s = sink.clone();
+                wv8.add_IsDocumentPlayingAudioChanged(
+                    &IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |wv, _| {
+                        if let Some(wv8) = wv.and_then(|w| w.cast::<ICoreWebView2_8>().ok()) {
+                            let on = take_bool(|p| wv8.IsDocumentPlayingAudio(p));
+                            s.event(id, ViewEvent::Audio(on));
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )?;
+            }
+
+            if let Ok(wv15) = webview.cast::<ICoreWebView2_15>() {
+                let s = sink.clone();
+                wv15.add_FaviconChanged(
+                    &FaviconChangedEventHandler::create(Box::new(move |wv, _| {
+                        let Some(wv15) = wv.and_then(|w| w.cast::<ICoreWebView2_15>().ok()) else {
+                            return Ok(());
+                        };
+                        let uri = take_string(|p| wv15.FaviconUri(p));
+                        if uri.is_empty() {
+                            s.event(id, ViewEvent::Favicon { uri, png: None });
+                            return Ok(());
+                        }
+                        let s2 = s.clone();
+                        let handler = GetFaviconCompletedHandler::create(Box::new(move |hr, stream| {
+                            let png = if hr.is_ok() { stream.as_ref().map(read_stream) } else { None };
+                            let png = png.filter(|b| !b.is_empty());
+                            s2.event(id, ViewEvent::Favicon { uri, png });
+                            Ok(())
+                        }));
+                        wv15.GetFavicon(COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, &handler)
+                    })),
+                    &mut token,
+                )?;
+            }
+
+            let s = sink.clone();
+            webview.add_NewWindowRequested(
+                &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+                    if let Some(args) = args {
+                        let uri = take_string(|p| args.Uri(p));
+                        let user_initiated = take_bool(|p| args.IsUserInitiated(p));
+                        let deferral = args.GetDeferral()?;
+                        let size = args.WindowFeatures().ok().and_then(|f| {
+                            let has = take_bool(|p| f.HasSize(p));
+                            let (mut w, mut h) = (0u32, 0u32);
+                            let _ = f.Width(&mut w);
+                            let _ = f.Height(&mut h);
+                            has.then_some((w, h))
+                        });
+                        s.event(
+                            id,
+                            ViewEvent::NewWindow(NewWindowRequest {
+                                uri,
+                                user_initiated,
+                                size,
+                                args,
+                                deferral,
+                                done: false,
+                            }),
+                        );
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn navigate(&self, url: &str) -> Result<()> {
+        unsafe { self.webview.Navigate(&HSTRING::from(url)) }
+    }
+
+    /// Size the view. For a visually hosted view the position comes from its
+    /// layer, so only the size matters; for a windowed one it is the rect.
+    pub fn set_bounds(&self, rect: RECT) -> Result<()> {
+        unsafe { self.controller.SetBounds(rect) }
+    }
+
+    pub fn set_visible(&self, visible: bool) -> Result<()> {
+        unsafe { self.controller.SetIsVisible(visible) }
+    }
+
+    pub fn focus(&self) -> Result<()> {
+        unsafe { self.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) }
+    }
+
+    pub fn reload(&self) -> Result<()> {
+        unsafe { self.webview.Reload() }
+    }
+
+    /// Reload without the cache (DevTools protocol: WebView2 has no direct call).
+    pub fn reload_hard(&self) -> Result<()> {
+        let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+        unsafe {
+            self.webview.CallDevToolsProtocolMethod(
+                &HSTRING::from("Page.reload"),
+                &HSTRING::from(r#"{"ignoreCache":true}"#),
+                &done,
+            )
+        }
+    }
+
+    /// The page's back/forward list (DevTools Page.getNavigationHistory:
+    /// `{currentIndex, entries: [{id, url, title}]}`), handed to `done`.
+    pub fn nav_list(&self, done: impl FnOnce(String) + 'static) -> Result<()> {
+        let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |hr, json| {
+            if hr.is_ok() {
+                done(json);
+            }
+            Ok(())
+        }));
+        unsafe {
+            self.webview.CallDevToolsProtocolMethod(
+                &HSTRING::from("Page.getNavigationHistory"),
+                &HSTRING::from("{}"),
+                &handler,
+            )
+        }
+    }
+
+    /// Load `url` in place of the current history entry (location.replace),
+    /// so the back/forward list doesn't grow.
+    pub fn replace(&self, url: &str) -> Result<()> {
+        let js = format!("location.replace({})", serde_json::to_string(url).unwrap_or_default());
+        let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+        unsafe { self.webview.ExecuteScript(&HSTRING::from(js), &done) }
+    }
+
+    /// Go straight to one entry of [`View::nav_list`], however far away.
+    pub fn go_to_entry(&self, entry: i64) -> Result<()> {
+        let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+        unsafe {
+            self.webview.CallDevToolsProtocolMethod(
+                &HSTRING::from("Page.navigateToHistoryEntry"),
+                &HSTRING::from(format!(r#"{{"entryId":{entry}}}"#)),
+                &done,
+            )
+        }
+    }
+
+    /// light | dark | anything else follows Windows. Applies to every view
+    /// sharing this profile, pages included.
+    pub fn set_color_scheme(&self, look: &str) -> Result<()> {
+        let wv13: ICoreWebView2_13 = self.webview.cast()?;
+        let scheme = match look {
+            "light" => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+            "dark" => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+            _ => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO,
+        };
+        unsafe { wv13.Profile()?.SetPreferredColorScheme(scheme) }
+    }
+
+    pub fn stop(&self) -> Result<()> {
+        unsafe { self.webview.Stop() }
+    }
+
+    pub fn go_back(&self) -> Result<()> {
+        unsafe { self.webview.GoBack() }
+    }
+
+    pub fn go_forward(&self) -> Result<()> {
+        unsafe { self.webview.GoForward() }
+    }
+
+    pub fn set_muted(&self, muted: bool) -> Result<()> {
+        let wv8: ICoreWebView2_8 = self.webview.cast()?;
+        unsafe { wv8.SetIsMuted(muted) }
+    }
+
+    /// Send a JSON message to the page (`window.chrome.webview` "message" event).
+    pub fn post_json(&self, json: &str) -> Result<()> {
+        unsafe { self.webview.PostWebMessageAsJson(&HSTRING::from(json)) }
+    }
+
+    /// Serve a local folder at `https://<host>/`.
+    pub fn map_folder(&self, host: &str, folder: &Path) -> Result<()> {
+        let wv3: ICoreWebView2_3 = self.webview.cast()?;
+        unsafe {
+            wv3.SetVirtualHostNameToFolderMapping(
+                &HSTRING::from(host),
+                &HSTRING::from(folder.as_os_str()),
+                COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY_CORS,
+            )
+        }
+    }
+
+    /// Tell WebView2 the parent window moved, so dropdowns and popups line up.
+    pub fn notify_parent_moved(&self) {
+        unsafe {
+            let _ = self.controller.NotifyParentWindowPositionChanged();
+        }
+    }
+
+    /// Forward mouse input. `at` is relative to the view's top-left corner.
+    pub fn send_mouse(&self, mouse: Mouse, keys: u32, at: POINT) {
+        let Some(comp) = &self.comp else { return };
+        use Button::*;
+        let (kind, data) = match mouse {
+            Mouse::Move => (COREWEBVIEW2_MOUSE_EVENT_KIND_MOVE, 0),
+            Mouse::Leave => (COREWEBVIEW2_MOUSE_EVENT_KIND_LEAVE, 0),
+            Mouse::Wheel(d) => (COREWEBVIEW2_MOUSE_EVENT_KIND_WHEEL, d as i32 as u32),
+            Mouse::HWheel(d) => (COREWEBVIEW2_MOUSE_EVENT_KIND_HORIZONTAL_WHEEL, d as i32 as u32),
+            Mouse::Down(Left) => (COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_DOWN, 0),
+            Mouse::Down(Right) => (COREWEBVIEW2_MOUSE_EVENT_KIND_RIGHT_BUTTON_DOWN, 0),
+            Mouse::Down(Middle) => (COREWEBVIEW2_MOUSE_EVENT_KIND_MIDDLE_BUTTON_DOWN, 0),
+            Mouse::Down(X(n)) => (COREWEBVIEW2_MOUSE_EVENT_KIND_X_BUTTON_DOWN, n as u32),
+            Mouse::Up(Left) => (COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_UP, 0),
+            Mouse::Up(Right) => (COREWEBVIEW2_MOUSE_EVENT_KIND_RIGHT_BUTTON_UP, 0),
+            Mouse::Up(Middle) => (COREWEBVIEW2_MOUSE_EVENT_KIND_MIDDLE_BUTTON_UP, 0),
+            Mouse::Up(X(n)) => (COREWEBVIEW2_MOUSE_EVENT_KIND_X_BUTTON_UP, n as u32),
+            Mouse::Double(Left) => (COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_DOUBLE_CLICK, 0),
+            Mouse::Double(Right) => (COREWEBVIEW2_MOUSE_EVENT_KIND_RIGHT_BUTTON_DOUBLE_CLICK, 0),
+            Mouse::Double(Middle) => (COREWEBVIEW2_MOUSE_EVENT_KIND_MIDDLE_BUTTON_DOUBLE_CLICK, 0),
+            Mouse::Double(X(n)) => (COREWEBVIEW2_MOUSE_EVENT_KIND_X_BUTTON_DOUBLE_CLICK, n as u32),
+        };
+        unsafe {
+            let _ = comp.SendMouseInput(kind, COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS(keys as i32), data, at);
+        }
+    }
+
+    /// The cursor the page wants right now (visually hosted views only).
+    pub fn cursor(&self) -> Option<HCURSOR> {
+        let comp = self.comp.as_ref()?;
+        let mut c = HCURSOR::default();
+        unsafe { comp.Cursor(&mut c).ok()? };
+        (!c.is_invalid()).then_some(c)
+    }
+}
+
+impl Drop for View {
     fn drop(&mut self) {
         unsafe {
             let _ = self.controller.Close();
+        }
+        if let Some((visual, layer)) = &self.visual {
+            compose::detach(layer, visual);
+        }
+    }
+}
+
+impl NewWindowRequest {
+    /// Make `view` the new window. `view` must be fresh (never navigated).
+    pub fn fulfill(mut self, view: &View) -> Result<()> {
+        self.done = true;
+        unsafe {
+            let r = self.args.SetNewWindow(&view.webview);
+            let _ = self.args.SetHandled(true);
+            let _ = self.deferral.Complete();
+            r
+        }
+    }
+}
+
+impl Drop for NewWindowRequest {
+    fn drop(&mut self) {
+        if !self.done {
+            // Cancel: no popup window, nothing opened.
+            unsafe {
+                let _ = self.args.SetHandled(true);
+                let _ = self.deferral.Complete();
+            }
         }
     }
 }

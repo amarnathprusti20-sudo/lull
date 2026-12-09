@@ -1,0 +1,50 @@
+:root {
+  --ground: #FFFFFF; --ink: #171717; --muted: #8C8C8C; --hairline: #E8E8E8; --frame: #F4F4F4;
+  --rgb: 0, 0, 0; --wash: rgba(var(--rgb), .0628); --hover: rgba(var(--rgb), .0419);
+  --accent: #171717; --accent-ink: #FFFFFF;
+  --font: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #1C1C1C; --ink: #EDEDED; --muted: #949494; --hairline: #333333; --frame: #131313;
+    --rgb: 255, 255, 255; --wash: rgba(var(--rgb), .0865); --hover: rgba(var(--rgb), .0595);
+    --accent: #EDEDED; --accent-ink: #171717;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--frame); color: var(--ink); font: 13px/1.4 var(--font); }
+html, body { height: 100%; overflow: hidden; }
+body { display: flex; flex-direction: column; }
+/* Lull's own title band, like the main window's: drag anywhere, doors on the right. */
+#band { flex: none; height: 40px; display: flex; justify-content: flex-end; align-items: center; padding: 0 7px; app-region: drag; user-select: none; }
+#scroll { flex: 1; overflow-y: auto; }
+.caps { display: flex; gap: 2px; app-region: no-drag; }
+.door { width: 26px; height: 26px; border-radius: 8px; display: inline-grid; place-items: center; font: 10px "Segoe Fluent Icons", "Segoe MDL2 Assets"; color: var(--ink); background: none; border: 0; padding: 0; cursor: default; }
+.door:hover { background: var(--hover); }
+.door:active { background: var(--wash); }
+.door.close:hover { background: #C42B1C; color: #fff; }
+.door.close:active { background: #B0261A; color: #fff; }
+main { max-width: 640px; margin: 0 auto; padding: 4px 24px 48px; }
+h2 { font-size: 12px; font-weight: 600; color: var(--muted); margin: 26px 4px 8px; text-transform: none; letter-spacing: .01em; }
+h2:first-child { margin-top: 0; }
+.group { background: var(--ground); border: 1px solid var(--hairline); border-radius: 12px; overflow: hidden; }
+.item { display: flex; align-items: center; gap: 16px; padding: 11px 14px; border-top: 1px solid var(--hairline); }
+.item:first-child { border-top: 0; }
+.item.sub { padding-left: 30px; }
+.text { flex: 1; min-width: 0; }
+.title { font-size: 13px; }
+.detail { font-size: 12px; color: var(--muted); margin-top: 1px; }
+.switch { position: relative; width: 34px; height: 20px; flex: none; border-radius: 10px; background: rgba(var(--rgb), .16); transition: background .15s; cursor: default; border: 0; padding: 0; }
+.switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.25); transition: transform .15s; }
+.switch.on { background: var(--accent); }
+.switch.on::after { transform: translateX(14px); background: var(--accent-ink); }
+.seg { display: inline-flex; flex: none; background: var(--wash); border-radius: 8px; padding: 2px; gap: 2px; }
+.seg button { font: inherit; font-size: 12px; color: var(--ink); background: none; border: 0; padding: 4px 10px; border-radius: 6px; cursor: default; }
+.seg button:hover { background: var(--hover); }
+.seg button.on { background: var(--ground); box-shadow: 0 1px 2px rgba(0,0,0,.12); }
+select, input[type=text] { font: inherit; color: var(--ink); background: var(--ground); border: 1px solid var(--hairline); border-radius: 7px; padding: 5px 8px; flex: none; }
+input[type=text] { width: 100%; margin-top: 8px; }
+input[type=text].bad { border-color: #D33; }
+input[type=range] { width: 160px; flex: none; accent-color: var(--accent); }
+.value { width: 44px; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; flex: none; }

@@ -1,0 +1,26 @@
+/* The band over a pop-up window's page: its site, and Lull's doors. */
+:root {
+  --ink: #171717; --muted: #8C8C8C; --frame: #F4F4F4; --warn: #C42B1C;
+  --rgb: 0, 0, 0; --wash: rgba(var(--rgb), .0628); --hover: rgba(var(--rgb), .0419);
+  --font: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --glyphs: "Segoe Fluent Icons", "Segoe MDL2 Assets";
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --ink: #EDEDED; --muted: #949494; --frame: #131313; --warn: #FF6B5E;
+    --rgb: 255, 255, 255; --wash: rgba(var(--rgb), .0865); --hover: rgba(var(--rgb), .0595); }
+}
+html, body { margin: 0; height: 100%; overflow: hidden; background: var(--frame); color: var(--ink); font: 12px/1 var(--font); user-select: none; }
+#band { height: 100%; display: flex; align-items: center; gap: 8px; padding: 0 5px 0 12px; app-region: drag; }
+#site { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+#lock { font: 11px var(--glyphs); color: var(--muted); flex: none; }
+#lock.warn { color: var(--warn); }
+#host { font-weight: 600; flex: none; max-width: 60%; overflow: hidden; text-overflow: ellipsis; }
+#title { color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+.caps { display: flex; gap: 2px; app-region: no-drag; flex: none; }
+.door { width: 26px; height: 26px; border-radius: 8px; display: inline-grid; place-items: center; font: 10px var(--glyphs); color: var(--ink); background: none; border: 0; padding: 0; cursor: default; transition: background-color .12s, color .12s; }
+.door:hover { background: var(--hover); }
+.door:active { background: var(--wash); }
+.door.close:hover { background: #C42B1C; color: #fff; }
+.door.close:active { background: #B0261A; color: #fff; }
+@media (prefers-reduced-motion: reduce) { .door { transition: none; } }
