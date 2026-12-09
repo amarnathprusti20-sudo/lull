@@ -51,6 +51,13 @@ const WM_NCMOUSELEAVE: u32 = 0x02A2;
 const TIMER_SESSION: usize = 1;
 const TIMER_HISTORY: usize = 2;
 pub const TIMER_FOLD: usize = 3;
+/// Once a minute: put tabs left alone long enough to sleep.
+const TIMER_SLEEP: usize = 4;
+#[cfg(not(debug_assertions))]
+const SLEEP_TICK: u32 = 60_000;
+/// Debug builds look every 5 seconds, for LULL_SLEEP_SECS.
+#[cfg(debug_assertions)]
+const SLEEP_TICK: u32 = 5_000;
 
 /// Run `f` with the app, unless it is already in use (then nothing happens
 /// and the event queue is drained later).
@@ -116,7 +123,11 @@ pub fn create() -> Result<HWND> {
 
 pub fn start(app: App) {
     dlog!("start");
+    let hwnd = app.hwnd;
     APP.with(|a| *a.borrow_mut() = Some(app));
+    unsafe {
+        SetTimer(Some(hwnd), TIMER_SLEEP, SLEEP_TICK, None);
+    }
     events::kick();
 }
 
@@ -517,6 +528,10 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     }
                     TIMER_HISTORY => {
                         with_app(|app| app.save_history());
+                    }
+                    TIMER_SLEEP => {
+                        with_app(|app| app.sleep_sweep());
+                        SetTimer(Some(hwnd), TIMER_SLEEP, SLEEP_TICK, None);
                     }
                     TIMER_FOLD => {
                         if with_app(|app| app.fold_tick()) == Some(true) {

@@ -3,6 +3,10 @@
 
 use serde::{Deserialize, Serialize};
 
+fn thirty() -> u32 {
+    30
+}
+
 fn yes() -> bool {
     true
 }
@@ -110,6 +114,10 @@ pub struct Prefs {
     /// Sized website pop-ups open in small windows, not tabs.
     #[serde(rename = "tabs.popupWindows", default = "yes")]
     pub tabs_popup_windows: bool,
+    /// Minutes a tab waits out of sight before it sleeps; 0: never (PLAN.md:
+    /// 5 minutes to never, 30 by default).
+    #[serde(rename = "tabs.sleep.minutes", default = "thirty")]
+    pub tabs_sleep_minutes: u32,
     #[serde(rename = "start.fresh", default)]
     pub start_fresh: bool,
 }
@@ -143,6 +151,9 @@ impl Prefs {
         match serde_json::from_value::<Prefs>(serde_json::Value::Object(map)) {
             Ok(mut p) => {
                 p.sidebar_width = p.sidebar_width.clamp(120.0, 440.0);
+                if p.tabs_sleep_minutes != 0 {
+                    p.tabs_sleep_minutes = p.tabs_sleep_minutes.clamp(5, 7 * 24 * 60);
+                }
                 if key == "search.custom" {
                     p.search_custom = crate::address::normalize_template(&p.search_custom);
                 }
@@ -179,6 +190,17 @@ mod tests {
         assert_eq!(p.search_engine, "google");
         assert_eq!(p.tabs_new_place, "next");
         assert!(!p.address_shown);
+        assert_eq!(p.tabs_sleep_minutes, 30);
+    }
+
+    #[test]
+    fn sleep_minutes_kept_in_range() {
+        let mut p = Prefs::default();
+        assert!(p.set("tabs.sleep.minutes", serde_json::json!(1)));
+        assert_eq!(p.tabs_sleep_minutes, 5);
+        assert!(p.set("tabs.sleep.minutes", serde_json::json!(0)));
+        assert_eq!(p.tabs_sleep_minutes, 0);
+        assert!(!p.set("tabs.sleep.minutes", serde_json::json!(-3)));
     }
 
     #[test]

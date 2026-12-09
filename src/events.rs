@@ -27,6 +27,9 @@ pub enum AppEvent {
     /// A pop-up window came to the front: its page takes the keys.
     PopupFocus(isize),
     Relayout,
+    /// A tab asked before sleeping: the page's answer
+    /// `[holds something typed, scrollX, scrollY]` as JSON.
+    SleepAsked(ViewId, String),
 }
 
 thread_local! {

@@ -20,6 +20,7 @@ mod clip;
 mod engine;
 mod events;
 mod history;
+mod memory;
 mod popup;
 mod prefs;
 mod session;
@@ -41,6 +42,9 @@ use windows::{
 };
 
 fn main() -> Result<()> {
+    if cfg!(debug_assertions) {
+        std::panic::set_hook(Box::new(|info| dlog!("PANIC: {info}")));
+    }
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

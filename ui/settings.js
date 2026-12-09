@@ -56,6 +56,16 @@ function engineSelect(key, withNone) {
   return s;
 }
 
+/// A list of numbers to pick from: [[value, label], ...].
+function numberSelect(key, choices) {
+  const s = el('select');
+  for (const [v, label] of choices) {
+    const o = el('option', null, label); o.value = v; if (P[key] === v) o.selected = true; s.append(o);
+  }
+  s.onchange = () => set(key, Number(s.value));
+  return s;
+}
+
 function group(title, items) {
   const frag = document.createDocumentFragment();
   frag.append(el('h2', null, title));
@@ -136,6 +146,8 @@ function render() {
       item('Closing a tab goes back to the one before', 'Otherwise you land on the tab beside it', toggle('tabs.closeGoesBack')),
       item('Keep the window when its last tab closes', 'Ctrl+W on the last, empty tab leaves it; Ctrl+Shift+W closes the window', toggle('tabs.keepWindow')),
       item('Close the window with its last page', 'Ctrl+W on the only page closes the window instead of leaving an empty tab', toggle('tabs.closeWindowWithPage'), { sub: true }),
+      item('Put tabs to sleep after', 'A tab you haven’t gone to in this long gives back its memory, and picks up where it was when you come back. Never one playing sound or holding something typed',
+        numberSelect('tabs.sleep.minutes', [[5, '5 minutes'], [10, '10 minutes'], [15, '15 minutes'], [30, '30 minutes'], [60, '1 hour'], [120, '2 hours'], [240, '4 hours'], [0, 'Never']])),
       item('Open sized pop-ups in small windows', 'A sign-in or checkout box a site opens at its own size gets a small window, not a tab', toggle('tabs.popupWindows')),
       item('Ctrl+W closes the tab under the address field', 'Otherwise it puts the field away first', toggle('tabs.closeUnderField'), { sub: true }),
     ]),

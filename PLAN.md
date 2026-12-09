@@ -52,9 +52,11 @@ moving on.
    No WebView2 is created until the tab is clicked.
 2. **Background memory target.** When a tab leaves the foreground, set its
    `MemoryUsageTargetLevel` to Low.
-3. **Sleeping tabs.** After 30 minutes in the background, call
-   `TrySuspendAsync`. If a suspended tab gets evicted later, fall back to
-   destroying the WebView2 and keeping only URL + scroll position.
+3. **Sleeping tabs.** After 30 minutes in the background (Settings: 5 minutes
+   to never), destroy the tab's WebView2 and keep only its URL, back/forward
+   pages and scroll position; it reloads when shown. (Changed in M2:
+   `TrySuspendAsync` was measured to free almost nothing, ~3 MB against
+   ~355 MB for unloading three busy tabs.)
 4. **Never sleep** tabs that are playing audio, pinned tabs the user marks as
    "keep awake", or the visible tabs of a split view.
 5. **Browser flags** passed through `AdditionalBrowserArguments`:

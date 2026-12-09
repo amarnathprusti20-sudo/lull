@@ -20,6 +20,8 @@ use webview2_com::{
     DocumentTitleChangedEventHandler, FaviconChangedEventHandler, GetFaviconCompletedHandler,
     HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
     ExecuteScriptCompletedHandler, LaunchingExternalUriSchemeEventHandler,
+    AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+    WebResourceRequestedEventHandler,
     Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler,
     SourceChangedEventHandler, WebMessageReceivedEventHandler, WindowCloseRequestedEventHandler,
@@ -67,6 +69,8 @@ pub enum ViewEvent {
     Message(String),
     /// The page's renderer went away (crash, killed).
     Crashed,
+    /// A lull:// address: answer it with [`Engine::answer`].
+    Internal(InternalRequest),
     /// The page called window.close().
     CloseRequested,
     /// The pointer shape the view wants (visually hosted views).
@@ -133,6 +137,50 @@ pub struct View {
     visual: Option<(IDCompositionVisual2, IDCompositionVisual2)>,
 }
 
+/// A request for a lull:// page, held open until Lull answers it.
+pub struct InternalRequest {
+    pub uri: String,
+    args: ICoreWebView2WebResourceRequestedEventArgs,
+    deferral: ICoreWebView2Deferral,
+}
+
+/// One WebView2 process, for lull://memory.
+pub struct ProcessReport {
+    pub pid: u32,
+    pub kind: &'static str,
+    /// Private bytes (what Task Manager calls Memory).
+    pub private: u64,
+}
+
+/// Private bytes of a process, 0 when Windows won't say.
+pub fn private_bytes(pid: u32) -> u64 {
+    use windows::Win32::System::{
+        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX},
+        Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return 0 };
+        let mut c = PROCESS_MEMORY_COUNTERS_EX::default();
+        let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        c.cb = size;
+        let ok = GetProcessMemoryInfo(h, (&mut c as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(), size).is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(h);
+        if ok { c.PrivateUsage as u64 } else { 0 }
+    }
+}
+
+fn kind_name(k: COREWEBVIEW2_PROCESS_KIND) -> &'static str {
+    match k {
+        COREWEBVIEW2_PROCESS_KIND_BROWSER => "Browser",
+        COREWEBVIEW2_PROCESS_KIND_RENDERER => "Pages",
+        COREWEBVIEW2_PROCESS_KIND_UTILITY => "Utility",
+        COREWEBVIEW2_PROCESS_KIND_SANDBOX_HELPER => "Sandbox helper",
+        COREWEBVIEW2_PROCESS_KIND_GPU => "Graphics",
+        COREWEBVIEW2_PROCESS_KIND_PPAPI_PLUGIN | COREWEBVIEW2_PROCESS_KIND_PPAPI_BROKER => "Plugin",
+        _ => "Other",
+    }
+}
+
 /// A pending request from a page to open a new window. Either hand it a new
 /// view with [`NewWindowRequest::fulfill`] or drop it to cancel the popup.
 pub struct NewWindowRequest {
@@ -190,7 +238,71 @@ fn read_stream(s: &IStream) -> Vec<u8> {
     out
 }
 
+/// Keeps note of the fields typed in on a page, so a tab holding something
+/// typed and not sent isn't put to sleep (after Search's PageDrafts, see
+/// LICENSE-Search). `__lullDrafts()` says whether any still holds text.
+pub const DRAFTS_SCRIPT: &str = r#"(() => {
+  if (globalThis.__lullDrafts) return;
+  const fields = new Set();
+  const eligible = el => el instanceof HTMLTextAreaElement || el.isContentEditable ||
+    (el instanceof HTMLInputElement && ['text','email','url','tel','number','search'].includes(el.type));
+  document.addEventListener('input', e => {
+    const el = e.target;
+    if (!e.isTrusted || !el || fields.has(el) || !eligible(el)) return;
+    for (const old of fields) if (!old.isConnected) fields.delete(old);
+    fields.add(el);
+  }, true);
+  Object.defineProperty(globalThis, '__lullDrafts', { value: () => {
+    for (const el of fields) {
+      if (!el.isConnected || !eligible(el)) continue;
+      if (el.isContentEditable ? el.textContent.trim() : el.value.trim() && el.value !== el.defaultValue) return true;
+    }
+    fields.clear();
+    return false;
+  } });
+})();"#;
+
+/// Passed to every browser process Lull starts.
+pub const BROWSER_ARGS: &str = "--process-per-site --enable-low-end-device-mode";
+
 impl Engine {
+    /// Answer a lull:// request: `build` gets every WebView2 process and
+    /// returns the page's HTML.
+    pub fn answer(&self, req: InternalRequest, build: impl FnOnce(Vec<ProcessReport>) -> String + 'static) {
+        let env = self.env.clone();
+        let finish = move |html: String| unsafe {
+            let bytes = html.into_bytes();
+            if let Some(stream) = windows::Win32::UI::Shell::SHCreateMemStream(Some(&bytes)) {
+                if let Ok(resp) = env.CreateWebResourceResponse(
+                    &stream,
+                    200,
+                    &HSTRING::from("OK"),
+                    &HSTRING::from("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store"),
+                ) {
+                    let _ = req.args.SetResponse(&resp);
+                }
+            }
+            let _ = req.deferral.Complete();
+        };
+        let mut out = Vec::new();
+        if let Ok(env8) = self.env.cast::<ICoreWebView2Environment8>() {
+            unsafe {
+                if let Ok(list) = env8.GetProcessInfos() {
+                    let mut n = 0u32;
+                    let _ = list.Count(&mut n);
+                    for i in 0..n {
+                        let Ok(info) = list.GetValueAtIndex(i) else { continue };
+                        let (mut pid, mut kind) = (0i32, COREWEBVIEW2_PROCESS_KIND::default());
+                        let _ = info.ProcessId(&mut pid);
+                        let _ = info.Kind(&mut kind);
+                        out.push(ProcessReport { pid: pid as u32, kind: kind_name(kind), private: private_bytes(pid as u32) });
+                    }
+                }
+            }
+        }
+        finish(build(out));
+    }
+
     /// Create the shared environment. Blocks (pumping messages) until ready.
     pub fn new(user_data_dir: &Path) -> Result<Self> {
         let _ = std::fs::create_dir_all(user_data_dir);
@@ -199,7 +311,17 @@ impl Engine {
         let (tx, rx) = mpsc::channel();
         CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
             Box::new(move |handler| unsafe {
-                CreateCoreWebView2EnvironmentWithOptions(None, &data_dir, None, &handler)
+                // PLAN.md's RAM flags: one renderer per site rather than per
+                // tab, and Chromium's low-memory mode.
+                let options = webview2_com::CoreWebView2EnvironmentOptions::default();
+                options.set_additional_browser_arguments(BROWSER_ARGS.to_string());
+                // lull:// pages (lull://memory) are answered by Lull itself.
+                let lull = webview2_com::CoreWebView2CustomSchemeRegistration::new("lull".into());
+                lull.set_treat_as_secure(true);
+                lull.set_has_authority_component(true);
+                options.set_scheme_registrations(vec![Some(lull.into())]);
+                let options: ICoreWebView2EnvironmentOptions = options.into();
+                CreateCoreWebView2EnvironmentWithOptions(None, &data_dir, &options, &handler)
                     .map_err(webview2_com::Error::WindowsError)
             }),
             Box::new(move |hr, env| {
@@ -369,6 +491,30 @@ impl View {
     }
 
     unsafe fn page_events(webview: &ICoreWebView2, id: ViewId, sink: &Rc<dyn Sink>) -> Result<()> {
+        let s = sink.clone();
+        let mut token = 0i64;
+        unsafe {
+            webview.AddWebResourceRequestedFilter(&HSTRING::from("lull://*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
+            webview.add_WebResourceRequested(
+                &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    let request = args.Request()?;
+                    let uri = take_string(|p| request.Uri(p));
+                    if uri.starts_with("lull://") {
+                        let deferral = args.GetDeferral()?;
+                        s.event(id, ViewEvent::Internal(InternalRequest { uri, args, deferral }));
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
+        unsafe {
+            webview.AddScriptToExecuteOnDocumentCreated(
+                &HSTRING::from(DRAFTS_SCRIPT),
+                &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(()))),
+            )?;
+        }
         let mut token = 0i64;
         unsafe {
             // A clicked email or phone link goes straight to the app Windows
@@ -570,6 +716,26 @@ impl View {
     /// layer, so only the size matters; for a windowed one it is the rect.
     pub fn set_bounds(&self, rect: RECT) -> Result<()> {
         unsafe { self.controller.SetBounds(rect) }
+    }
+
+    /// A tab out of sight asks its page to keep less in memory (PLAN.md's
+    /// background memory target); back on screen, it goes back to normal.
+    pub fn set_memory_low(&self, low: bool) -> Result<()> {
+        let wv19: ICoreWebView2_19 = self.webview.cast()?;
+        let level = if low { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL };
+        unsafe { wv19.SetMemoryUsageTargetLevel(level) }
+    }
+
+    /// Put the page to sleep: its timers and scripts stop and WebView2 gives
+    /// back what memory it can. Only a hidden view can be. It wakes by
+    /// Run a script in the page and hand its JSON result to `done`
+    /// ("null" when it failed).
+    pub fn eval(&self, js: &str, done: impl FnOnce(String) + 'static) -> Result<()> {
+        let handler = ExecuteScriptCompletedHandler::create(Box::new(move |hr, json| {
+            done(if hr.is_ok() { json } else { "null".into() });
+            Ok(())
+        }));
+        unsafe { self.webview.ExecuteScript(&HSTRING::from(js), &handler) }
     }
 
     pub fn set_visible(&self, visible: bool) -> Result<()> {

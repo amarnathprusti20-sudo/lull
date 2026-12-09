@@ -237,6 +237,47 @@ function makeRow(t, rows) {
   return row;
 }
 
+// A tab closing: it fades where it was, and the rows after it slide into
+// its place rather than jumping.
+const CLOSE_MS = matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 180;
+const CLOSE_EASE = 'cubic-bezier(.2, .9, .25, 1)';
+
+/// Before the rows change: if a tab has gone, note where everything was and
+/// leave a fading copy of its row. Hand the result to slideFrom afterwards.
+function closingStart(container, rows) {
+  if (!CLOSE_MS) return null;
+  const open = new Set(S.tabs.map(t => t.id));
+  const gone = [...rows].filter(([id]) => !open.has(id)).map(([, row]) => row);
+  if (!gone.length) return null;
+  const was = new Map();
+  for (const c of container.children) if (!c.classList.contains('ghost')) was.set(c, c.getBoundingClientRect());
+  for (const row of gone) fadeGhost(row);
+  return was;
+}
+
+/// A copy of the closed row, left where it was, fading out.
+function fadeGhost(row) {
+  if (!row.offsetWidth) return;
+  const g = row.cloneNode(true);
+  g.classList.add('ghost');
+  g.removeAttribute('data-id');
+  Object.assign(g.style, { position: 'absolute', left: row.offsetLeft + 'px', top: row.offsetTop + 'px', width: row.offsetWidth + 'px', height: row.offsetHeight + 'px', margin: '0', pointerEvents: 'none' });
+  row.parentNode.append(g);
+  g.animate([{ opacity: 1, transform: 'scale(1)' }, { opacity: 0, transform: 'scale(.96)' }], { duration: CLOSE_MS, easing: 'ease-out' })
+    .finished.then(() => g.remove(), () => g.remove());
+}
+
+/// Rows that moved play the move back from where they were.
+function slideFrom(was) {
+  if (!was) return;
+  for (const [c, r] of was) {
+    if (!c.isConnected) continue;
+    const n = c.getBoundingClientRect();
+    const dx = r.left - n.left, dy = r.top - n.top;
+    if (dx || dy) c.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'none' }], { duration: CLOSE_MS, easing: CLOSE_EASE });
+  }
+}
+
 function syncRows(container, rows, before) {
   const seen = new Set();
   const order = [];
@@ -276,12 +317,14 @@ function renderColumn() {
   const top = P('tabs.newPlace') === 'top';
   if (P('column.newTab.hidden')) { add && add.remove(); add = null; }
   else if (!add) { add = newTabRow(); }
+  const was = closingStart(list, ui.rows);
   if (add) { add.remove(); }
   // Keep only tab rows while syncing, then put the New tab row back.
   syncRows(list, ui.rows, null);
   if (add) {
     if (top) list.prepend(add); else list.append(add);
   }
+  slideFrom(was);
 }
 
 /// Fold or unfold a panel; on Ctrl+S it slides, alongside the page.
@@ -316,6 +359,7 @@ function renderStrip() {
   if (!add) {
     add = door(G.plus, 'add', () => post({ t: 'newTab' }), 'New tab');
   }
+  const was = closingStart(tabs, ui.pills);
   add.remove();
   syncRows(tabs, ui.pills, null);
   tabs.append(add);
@@ -327,6 +371,7 @@ function renderStrip() {
     p.style.width = w + 'px';
     p.classList.toggle('narrow', w < 104);
   }
+  slideFrom(was);
 }
 
 // ---- address line (address.shown)
@@ -469,7 +514,7 @@ function tabDown(e, row) {
     row.style.transform = '';
     if (drag && drag.moved) {
       const pos = vertical ? ev.clientY : ev.clientX;
-      const others = [...container.querySelectorAll('.tab')].filter(r => r !== row);
+      const others = [...container.querySelectorAll('.tab:not(.ghost)')].filter(r => r !== row);
       let to = others.length;
       for (let i = 0; i < others.length; i++) {
         const r = others[i].getBoundingClientRect();
@@ -853,7 +898,7 @@ function sendRegions() {
     const band = sidebar() ? $('.band', col) : strip;
     const b = rect(band);
     if (b) R.drag.push(b);
-    for (const d of panel.querySelectorAll('.door:not(.cap), .tab, .line, .add')) {
+    for (const d of panel.querySelectorAll('.door:not(.cap), .tab:not(.ghost), .line, .add')) {
       const r = rect(d); if (r) R.nodrag.push(r);
     }
     R.min = rect(panel.querySelector('.cap.min'));

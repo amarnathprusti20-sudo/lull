@@ -47,6 +47,16 @@ struct FoldAnim {
     start: Instant,
 }
 
+/// How long a tab waits out of sight before it sleeps. Debug builds take
+/// LULL_SLEEP_SECS instead, so the rules can be tried without the wait.
+fn sleep_wait(minutes: u32) -> std::time::Duration {
+    #[cfg(debug_assertions)]
+    if let Some(s) = std::env::var("LULL_SLEEP_SECS").ok().and_then(|v| v.parse().ok()) {
+        return std::time::Duration::from_secs(s);
+    }
+    std::time::Duration::from_secs(minutes as u64 * 60)
+}
+
 /// CSS's cubic-bezier(.25, .8, .25, 1), so the page and the UI move as one.
 fn ease(x: f32) -> f32 {
     let (x1, y1, x2, y2) = (0.25f32, 0.8f32, 0.25f32, 1.0f32);
@@ -139,6 +149,15 @@ struct Tab {
     /// refreshed whenever it changes.
     live: Vec<LiveEntry>,
     live_at: usize,
+    /// When the tab last left the screen: the sleep timer counts from here.
+    left: Instant,
+    /// Its page was let go by sleeping; showing it rebuilds it.
+    slept: bool,
+    /// A sleep check is waiting for the page's answer.
+    asking: bool,
+    /// Where the page was scrolled when it went to sleep, put back if its
+    /// page has to be rebuilt.
+    scroll: Option<(f64, f64)>,
 }
 
 struct LiveEntry {
@@ -235,6 +254,10 @@ impl Tab {
             carried: Trail::default(),
             live: Vec::new(),
             live_at: 0,
+            left: Instant::now(),
+            slept: false,
+            asking: false,
+            scroll: None,
         }
     }
 
@@ -391,6 +414,15 @@ impl App {
         if !app.tab(active).map(|t| t.url.is_empty()).unwrap_or(true) {
             app.ensure_view(active);
         }
+        // Debug builds: LULL_LOAD_ALL loads every restored tab, so sleeping
+        // can be tried without going to each.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("LULL_LOAD_ALL").is_some() {
+            let ids: Vec<ViewId> = app.tabs.iter().filter(|t| !t.url.is_empty()).map(|t| t.id).collect();
+            for id in ids {
+                app.ensure_view(id);
+            }
+        }
         app.layout();
         Ok(app)
     }
@@ -496,6 +528,101 @@ impl App {
         }
     }
 
+    // ---- sleeping tabs (PLAN.md's RAM strategy; rules after Search's Sleep)
+
+    /// Why a tab has to stay awake, the clock aside; None when nothing keeps it.
+    fn awake_because(&self, t: &Tab) -> Option<&'static str> {
+        if t.id == self.active {
+            return Some("on screen");
+        }
+        if t.view.is_none() || t.creating {
+            return Some("no page");
+        }
+        if t.loading {
+            return Some("still loading");
+        }
+        if t.audible {
+            return Some("playing sound");
+        }
+        // A sign-in tab hands its answer back to the page that opened it.
+        if self.active_tab().is_some_and(|a| a.opener == Some(t.id)) {
+            return Some("the page on screen came from it");
+        }
+        None
+    }
+
+    /// Once a minute: ask each tab left alone long enough whether it holds
+    /// anything typed, then put it to sleep (see sleep_answer).
+    pub fn sleep_sweep(&mut self) {
+        let minutes = self.prefs.tabs_sleep_minutes;
+        if minutes == 0 {
+            return;
+        }
+        let wait = sleep_wait(minutes);
+        let due: Vec<ViewId> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.asking && t.left.elapsed() >= wait && self.awake_because(t).is_none())
+            .map(|t| t.id)
+            .collect();
+        for id in due {
+            let Some(t) = self.tab_mut(id) else { continue };
+            let Some(view) = &t.view else { continue };
+            let asked = view.eval(
+                "[!!(globalThis.__lullDrafts && __lullDrafts()), scrollX, scrollY]",
+                move |json| events::post(AppEvent::SleepAsked(id, json)),
+            );
+            t.asking = asked.is_ok();
+        }
+    }
+
+    /// The page answered: nothing typed, and nothing else woke it meanwhile,
+    /// so it sleeps.
+    fn sleep_answer(&mut self, id: ViewId, json: &str) {
+        let Some(t) = self.tab_mut(id) else { return };
+        t.asking = false;
+        let answer: Value = serde_json::from_str(json).unwrap_or(Value::Null);
+        // A page that couldn't answer (still starting, a PDF) may sleep.
+        if answer[0].as_bool() == Some(true) {
+            dlog!("sleep {id}: holding something typed");
+            return;
+        }
+        let place = answer[1].as_f64().zip(answer[2].as_f64());
+        let wait = sleep_wait(self.prefs.tabs_sleep_minutes);
+        let Some(t) = self.tab(id) else { return };
+        if self.prefs.tabs_sleep_minutes == 0 || t.left.elapsed() < wait {
+            return;
+        }
+        if let Some(why) = self.awake_because(t) {
+            dlog!("sleep {id}: {why}");
+            return;
+        }
+        // Asleep, the page is let go to free its memory, as Search does; the
+        // tab keeps its address, its pages either way and its place.
+        self.unload(id);
+        if let Some(t) = self.tab_mut(id) {
+            t.scroll = place;
+            t.slept = true;
+            dlog!("slept {id}");
+        }
+        self.ui_dirty = true;
+    }
+
+    /// Let a tab's page go: it keeps its address, its pages either way and
+    /// its place, and is rebuilt when next shown.
+    fn unload(&mut self, id: ViewId) {
+        let Some(t) = self.tab_mut(id) else { return };
+        t.carried = t.trail();
+        t.live.clear();
+        t.live_at = 0;
+        t.slept = false;
+        t.asking = false;
+        t.view = None;
+        t.loading = false;
+        t.audible = false;
+        t.pending = Pending::Navigate(t.url.clone());
+    }
+
     fn activate(&mut self, id: ViewId) {
         if self.tab(id).is_none() {
             return;
@@ -503,6 +630,11 @@ impl App {
         if id != self.active {
             if let Some(v) = self.active_view() {
                 let _ = v.set_visible(false);
+                let _ = v.set_memory_low(true);
+            }
+            let old = self.active;
+            if let Some(t) = self.tab_mut(old) {
+                t.left = Instant::now();
             }
             self.active = id;
         }
@@ -516,6 +648,15 @@ impl App {
         }
         if let Some(v) = self.active_view() {
             let _ = v.set_visible(true);
+            let _ = v.set_memory_low(false);
+        }
+        if let Some(t) = self.tab_mut(id) {
+            t.slept = false;
+            // A page still there is where it was scrolled; the place is kept
+            // only for a page that has to be rebuilt.
+            if t.view.is_some() {
+                t.scroll = None;
+            }
         }
         if !has_url && !has_view {
             self.open_field("blank");
@@ -951,6 +1092,7 @@ impl App {
                     self.command(c);
                 }
             }
+            AppEvent::SleepAsked(id, json) => self.sleep_answer(id, &json),
             AppEvent::PopupFocus(h) => {
                 if let Some(p) = self.popups.iter().find(|p| p.hwnd.0 as isize == h) {
                     p.focus();
@@ -1043,6 +1185,8 @@ impl App {
                 }
                 if id == active {
                     let _ = view.set_visible(true);
+                } else {
+                    let _ = view.set_memory_low(true);
                 }
                 t.view = Some(view);
                 if id == active && !field_open {
@@ -1059,6 +1203,10 @@ impl App {
             if let Ok(v) = serde_json::from_str::<Value>(&json) {
                 self.on_message(id, &v);
             }
+            return;
+        }
+        if let ViewEvent::Internal(req) = e {
+            self.answer_internal(req);
             return;
         }
         if let Some(i) = self.popup_of(id) {
@@ -1125,6 +1273,9 @@ impl App {
                 let Some(t) = self.tab_mut(id) else { return };
                 t.loading = on;
                 if !on {
+                    if let (Some((x, y)), Some(v)) = (t.scroll.take(), &t.view) {
+                        let _ = v.eval(&format!("scrollTo({x}, {y})"), |_| {});
+                    }
                     let (url, title) = (t.url.clone(), t.title.clone());
                     self.history.title(&url, &title);
                 }
@@ -1151,10 +1302,13 @@ impl App {
             }
             ViewEvent::NewWindow(req) => self.on_new_window(id, req),
             ViewEvent::Crashed => {
-                let Some(t) = self.tab_mut(id) else { return };
-                t.view = None;
-                t.loading = false;
-                t.pending = Pending::Navigate(t.url.clone());
+                // Its page gone (a crash, or Windows taking back a sleeping
+                // tab's memory): the tab keeps its address, its pages either
+                // way and its place, and is rebuilt when next shown.
+                if self.tab(id).is_none() {
+                    return;
+                }
+                self.unload(id);
                 if id == active {
                     self.ensure_view(id);
                 }
@@ -1165,10 +1319,27 @@ impl App {
                     self.close(id);
                 }
             }
-            ViewEvent::Message(_) | ViewEvent::Cursor(_) => {}
+            ViewEvent::Message(_) | ViewEvent::Cursor(_) | ViewEvent::Internal(_) => {}
         }
         self.ui_dirty = true;
         self.session_dirty = true;
+    }
+
+    /// A lull:// page: lull://memory, or a page saying there is none.
+    fn answer_internal(&mut self, req: crate::engine::InternalRequest) {
+        let path = req.uri.trim_start_matches("lull://").trim_end_matches('/').to_ascii_lowercase();
+        if path == "memory" {
+            let counts = crate::memory::TabCounts {
+                total: self.tabs.iter().filter(|t| !t.url.is_empty()).count(),
+                awake: self.tabs.iter().filter(|t| t.view.is_some()).count(),
+                asleep: self.tabs.iter().filter(|t| t.slept).count(),
+                unloaded: self.tabs.iter().filter(|t| t.view.is_none() && !t.slept && !t.url.is_empty()).count(),
+            };
+            self.engine.answer(req, move |procs| crate::memory::page(procs, counts));
+        } else {
+            let uri = req.uri.clone();
+            self.engine.answer(req, move |_| crate::memory::not_found(&uri));
+        }
     }
 
     fn on_favicon(&mut self, id: ViewId, uri: &str, png: Option<Vec<u8>>) {
@@ -1803,7 +1974,7 @@ impl App {
                     "icon": if t.icon.is_empty() { String::new() } else { format!("https://{ICON_HOST}/{}?v={}", t.icon, t.icon_ver) },
                     "letter": t.letter(),
                     "loading": t.loading && t.view.is_some(),
-                    "asleep": t.view.is_none() && !t.creating && !t.url.is_empty(),
+                    "asleep": (t.view.is_none() && !t.creating && !t.url.is_empty()),
                     "blank": t.blank(),
                     "muted": t.muted,
                     "audible": t.audible,
