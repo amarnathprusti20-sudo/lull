@@ -1,3 +1,4 @@
+// From Search for Mac's Float.swift by Office Commun (MIT, see LICENSE-Search).
 (function () {
   if (window.__officeFloatUnseen) return;
   var stopped = new WeakSet();

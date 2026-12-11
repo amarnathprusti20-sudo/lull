@@ -39,6 +39,11 @@ pub enum AppEvent {
     Float(crate::floater::FloatAct),
     /// A page left answered whether it has a video to float.
     FloatAnswer(ViewId, String),
+    /// A page's picture, taken as it left the screen (base64 JPEG).
+    Picture(ViewId, String),
+    /// A page's own icon links, to check an icon from another site against:
+    /// (view, icon address, icon, page, the links as JSON).
+    IconLinks(ViewId, String, Vec<u8>, String, String),
 }
 
 thread_local! {

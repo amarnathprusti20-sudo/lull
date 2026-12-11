@@ -6,6 +6,15 @@ Ported so far:
 - Copy Clean Link rules (tracking parameter lists and cleaning logic)
 - Address field rules (deciding between an address and a search, scheme choice)
 - Interface measurements and colours of the tab column, tab strip and address field
+- Ad and tracker blocking: the built-in rules, pop-under refusal and per-site pausing
+- Reading mode (src/page/reader.js, reader.css)
+- Hide Elements (src/page/veil.js and its rules)
+- Floating video (src/page/float/*.js, from Float.swift)
+- Spaces, pins, pin folders and live folders, tab groups, Split View and
+  profiles: their behaviour and their files (spaces.json, session*.json,
+  pins.json, pin-folders.json, profiles.json)
+- Space colours, gradients and wash strengths (the OKLab colour maths)
+- Send links to a space (link routes), glances at pins and folder peeks
 
 ----------------------------------------------------------------------------
 

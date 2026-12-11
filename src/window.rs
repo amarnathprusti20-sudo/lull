@@ -53,6 +53,8 @@ const TIMER_HISTORY: usize = 2;
 pub const TIMER_FOLD: usize = 3;
 /// Every second while a video floats.
 pub const TIMER_FLOAT: usize = 9;
+/// Once, a moment after a page shows or loads: its picture.
+pub const TIMER_PICTURE: usize = 10;
 /// Once a minute: put tabs left alone long enough to sleep.
 const TIMER_SLEEP: usize = 4;
 #[cfg(not(debug_assertions))]
@@ -547,6 +549,10 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                             SetTimer(Some(hwnd), TIMER_FOLD, 8, None);
                         }
                     }
+                    TIMER_PICTURE => {
+                        KillTimer(Some(hwnd), TIMER_PICTURE).ok();
+                        with_app(|app| app.take_pictures());
+                    }
                     TIMER_FLOAT => {
                         if with_app(|app| app.float_tick()) == Some(true) {
                             SetTimer(Some(hwnd), TIMER_FLOAT, 1000, None);
@@ -745,5 +751,23 @@ pub fn show_quietly(hwnd: HWND) {
             }
         }
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+}
+
+/// The folder picker: a folder's path, or None when cancelled.
+pub fn pick_folder(owner: HWND, title: &str) -> Option<String> {
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH};
+    unsafe {
+        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let o = d.GetOptions().ok()?;
+        d.SetOptions(o | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
+        let _ = d.SetTitle(&windows::core::HSTRING::from(title));
+        d.Show(Some(owner)).ok()?;
+        let item = d.GetResult().ok()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _));
+        s
     }
 }

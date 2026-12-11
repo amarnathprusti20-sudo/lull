@@ -17,7 +17,7 @@ use webview2_com::{
     ContainsFullScreenElementChangedEventHandler, CursorChangedEventHandler,
     CoTaskMemPWSTR, CreateCoreWebView2CompositionControllerCompletedHandler,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    DocumentTitleChangedEventHandler, FaviconChangedEventHandler, GetFaviconCompletedHandler,
+    DocumentTitleChangedEventHandler, DownloadStartingEventHandler, FaviconChangedEventHandler, GetFaviconCompletedHandler,
     HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
     ExecuteScriptCompletedHandler, LaunchingExternalUriSchemeEventHandler,
     AddScriptToExecuteOnDocumentCreatedCompletedHandler,
@@ -60,7 +60,8 @@ pub enum ViewEvent {
     Loading(bool),
     History { back: bool, forward: bool },
     /// The site's icon changed; `png` is the icon itself when it could be read.
-    Favicon { uri: String, png: Option<Vec<u8>> },
+    /// `page`: the address of the page the icon is for, read as it came.
+    Favicon { uri: String, png: Option<Vec<u8>>, page: String },
     Audio(bool),
     Fullscreen(bool),
     /// The page asked for a new window (link with target=_blank, window.open).
@@ -210,6 +211,17 @@ pub struct NewWindowRequest {
     args: ICoreWebView2NewWindowRequestedEventArgs,
     deferral: ICoreWebView2Deferral,
     done: bool,
+}
+
+thread_local! {
+    /// Where downloads land, when not Windows' own Downloads folder: the
+    /// space on screen's own folder (Search's Space.downloads).
+    static DOWNLOADS: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The folder downloads go to from now on; None for the usual one.
+pub fn set_downloads_folder(folder: Option<std::path::PathBuf>) {
+    DOWNLOADS.with(|d| *d.borrow_mut() = folder);
 }
 
 fn win_err(e: webview2_com::Error) -> Error {
@@ -778,6 +790,32 @@ impl View {
                 )?;
             }
 
+            if let Ok(wv4) = webview.cast::<ICoreWebView2_4>() {
+                wv4.add_DownloadStarting(
+                    &DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                        let Some(args) = args else { return Ok(()) };
+                        let Some(folder) = DOWNLOADS.with(|d| d.borrow().clone()) else { return Ok(()) };
+                        if !folder.is_dir() {
+                            return Ok(());
+                        }
+                        // The name WebView2 chose (made unique there), in the
+                        // space's folder instead; unique there too.
+                        let chosen = take_string(|p| args.ResultFilePath(p));
+                        let name = Path::new(&chosen).file_name().map(|n| n.to_owned()).unwrap_or_else(|| "download".into());
+                        let mut target = folder.join(&name);
+                        let stem = Path::new(&name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                        let ext = Path::new(&name).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+                        let mut n = 1;
+                        while target.exists() && n < 1000 {
+                            target = folder.join(format!("{stem} ({n}){ext}"));
+                            n += 1;
+                        }
+                        args.SetResultFilePath(&HSTRING::from(target.as_os_str()))
+                    })),
+                    &mut token,
+                )?;
+            }
+
             if let Ok(wv15) = webview.cast::<ICoreWebView2_15>() {
                 let s = sink.clone();
                 wv15.add_FaviconChanged(
@@ -786,15 +824,21 @@ impl View {
                             return Ok(());
                         };
                         let uri = take_string(|p| wv15.FaviconUri(p));
+                        let page = take_string(|p| wv15.Source(p));
                         if uri.is_empty() {
-                            s.event(id, ViewEvent::Favicon { uri, png: None });
+                            s.event(id, ViewEvent::Favicon { uri, png: None, page });
                             return Ok(());
                         }
                         let s2 = s.clone();
+                        let wv_done = wv15.clone();
                         let handler = GetFaviconCompletedHandler::create(Box::new(move |hr, stream| {
                             let png = if hr.is_ok() { stream.as_ref().map(read_stream) } else { None };
                             let png = png.filter(|b| !b.is_empty());
-                            s2.event(id, ViewEvent::Favicon { uri, png });
+                            // Gone to another page while it was fetched: the
+                            // icon is that page's, or nobody's; dropped.
+                            let now = take_string(|p| wv_done.Source(p));
+                            let page = if now == page { page.clone() } else { String::new() };
+                            s2.event(id, ViewEvent::Favicon { uri: uri.clone(), png, page });
                             Ok(())
                         }));
                         wv15.GetFavicon(COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, &handler)
@@ -965,6 +1009,22 @@ impl View {
                 &done,
             )
         }
+    }
+
+    /// A small picture of the page as it is on screen (DevTools
+    /// Page.captureScreenshot), as base64 JPEG, handed to `done`. A page not
+    /// on screen is not drawn, and never answers: ask before hiding it.
+    pub fn picture(&self, w: i32, h: i32, scale: f64, done: impl FnOnce(String) + 'static) -> Result<()> {
+        let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |hr, json| {
+            if hr.is_ok() {
+                if let Some(data) = serde_json::from_str::<serde_json::Value>(&json).ok().and_then(|v| v["data"].as_str().map(str::to_string)) {
+                    done(data);
+                }
+            }
+            Ok(())
+        }));
+        let params = format!(r#"{{"format":"jpeg","quality":62,"clip":{{"x":0,"y":0,"width":{w},"height":{h},"scale":{scale}}}}}"#);
+        unsafe { self.webview.CallDevToolsProtocolMethod(&HSTRING::from("Page.captureScreenshot"), &HSTRING::from(params), &handler) }
     }
 
     /// The page's back/forward list (DevTools Page.getNavigationHistory:

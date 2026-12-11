@@ -149,6 +149,21 @@ pub struct Prefs {
     /// its own (Search's `float.leave`, on by default).
     #[serde(rename = "float.leave", default = "yes")]
     pub float_leave: bool,
+    /// Send links to a space (Search's SpaceRoutes): off by default.
+    /// A card with a picture of a pin's page on hover (Search: on).
+    #[serde(rename = "pins.preview", default = "yes")]
+    pub pins_preview: bool,
+    /// The same card for every tab (Search: off).
+    #[serde(rename = "tabs.preview", default)]
+    pub tabs_preview: bool,
+    /// A look into folded folders and groups on hover (Search: off).
+    #[serde(rename = "pins.peek", default)]
+    pub pins_peek: bool,
+    #[serde(rename = "spaces.links", default)]
+    pub spaces_links: bool,
+    /// Each site and the space its links open in.
+    #[serde(rename = "spaces.links.rules", default)]
+    pub spaces_links_rules: Vec<crate::routes::Route>,
 }
 
 impl Default for Prefs {
@@ -182,6 +197,18 @@ impl Prefs {
                 p.sidebar_width = p.sidebar_width.clamp(120.0, 440.0);
                 if p.tabs_sleep_minutes != 0 {
                     p.tabs_sleep_minutes = p.tabs_sleep_minutes.clamp(5, 7 * 24 * 60);
+                }
+                if key == "spaces.links.rules" {
+                    let mut seen = std::collections::HashSet::new();
+                    p.spaces_links_rules = std::mem::take(&mut p.spaces_links_rules)
+                        .into_iter()
+                        .filter_map(|r| Some(crate::routes::Route { site: crate::routes::site(&r.site)?, space: r.space }))
+                        .rev()
+                        .filter(|r| seen.insert(r.site.clone()))
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
                 }
                 if key == "shield.paused" {
                     let mut sites: Vec<String> = p

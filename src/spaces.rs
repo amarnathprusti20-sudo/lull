@@ -85,9 +85,33 @@ impl Space {
         !(self.is_first() || self.shares_sign_ins == Some(true))
     }
 
-    /// The WebView2 profile its tabs use, if not the default one.
-    pub fn profile_name(&self) -> Option<String> {
-        self.owns_store().then(|| format!("space-{}", self.id.to_ascii_lowercase()))
+    /// The profile it is in (Search's `profile`): Personal when none.
+    pub fn profile(&self) -> String {
+        self.rest
+            .get("profile")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+            .map(str::to_ascii_uppercase)
+            .unwrap_or_else(|| crate::profiles::PERSONAL_ID.to_string())
+    }
+
+    /// A store of its own, as Search decides it: not the first space, not
+    /// one made signed in with the others, and not another profile's home
+    /// from before the choice.
+    pub fn owns_store_in(&self, profiles: &[crate::profiles::Profile]) -> bool {
+        let p = self.profile();
+        let home = !crate::profiles::is_personal(&p) && profiles.iter().any(|x| x.id.eq_ignore_ascii_case(&p) && x.home.eq_ignore_ascii_case(&self.id));
+        self.owns_store() && !(home && self.shares_sign_ins.is_none())
+    }
+
+    /// The WebView2 profile its tabs use, if not the default one: its own,
+    /// or its profile's.
+    pub fn profile_name(&self, profiles: &[crate::profiles::Profile]) -> Option<String> {
+        if self.owns_store_in(profiles) {
+            Some(format!("space-{}", self.id.to_ascii_lowercase()))
+        } else {
+            crate::profiles::store_name(&self.profile())
+        }
     }
 
     /// session.json for the first space, session-<ID>.json for the others.
@@ -116,9 +140,9 @@ pub fn write(list: &[Space]) {
     crate::store::write_json(&crate::store::file("spaces.json"), &list);
 }
 
-/// Whether a space is shown here: those of Search's Personal profile only.
+/// Whether a space is in Search's Personal profile.
 pub fn personal(s: &Space) -> bool {
-    s.rest.get("profile").map(|p| p.is_null()).unwrap_or(true)
+    crate::profiles::is_personal(&s.profile())
 }
 
 /// A fresh space id, upper case as Swift writes a UUID.
@@ -155,10 +179,20 @@ pub fn erase_later(profile: &str) {
 pub fn sweep(user_data: &std::path::Path) {
     let path = crate::store::file("erase-profiles.json");
     let list: Vec<String> = crate::store::read_json(&path).unwrap_or_default();
+    let folder = user_data.join("EBWebView");
     for p in &list {
-        if p.starts_with("space-") && !p.contains(['/', '\\', '.']) {
+        if (p.starts_with("space-") || p.starts_with("profile-")) && !p.contains(['/', '\\', '.']) {
             // WebView2 keeps a profile in WV2Profile_<name>.
-            let _ = std::fs::remove_dir_all(user_data.join("EBWebView").join(format!("WV2Profile_{p}")));
+            let _ = std::fs::remove_dir_all(folder.join(format!("WV2Profile_{p}")));
+        }
+    }
+    // Private tabs' stores live in memory; WebView2 still leaves an empty
+    // folder for each. None is open at the start.
+    if let Ok(dir) = std::fs::read_dir(&folder) {
+        for e in dir.flatten() {
+            if e.file_name().to_string_lossy().starts_with("WV2Profile_private-") {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
         }
     }
     let _ = std::fs::remove_file(&path);

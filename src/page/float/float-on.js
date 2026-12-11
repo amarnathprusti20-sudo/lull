@@ -1,3 +1,4 @@
+// From Search for Mac's Float.swift by Office Commun (MIT, see LICENSE-Search).
 (function () {
   var videos = document.querySelectorAll('video');
   var unseen = window.__officeFloatUnseen || function () { return false; };

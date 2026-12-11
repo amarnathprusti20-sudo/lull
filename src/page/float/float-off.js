@@ -1,3 +1,4 @@
+// From Search for Mac's Float.swift by Office Commun (MIT, see LICENSE-Search).
 (function () {
   // The engine may have put the video in its own floating window as well —
   // some players ask for that themselves. Leaving one and not the other

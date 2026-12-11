@@ -161,17 +161,22 @@ commit, tag.
 
 Done and checked in a running Lull: reader, Ctrl+K, element hiding,
 private tabs (own in-memory store each, nothing written), Spaces (own
-cookies and sign-ins optional, Alt+1–9, icons, colours and the wash,
-delete erases the space's store at the next start), pins (squares and
-rows, Ctrl+W lets a pin's page go), pin folders and live (feed) folders,
-tab groups, Split View up to four pages (side by side, stacked, lanes;
-draggable dividers), floating video in Lull's own window. Spaces, pins,
-folders, groups and splits use Search's files and formats.
+cookies and sign-ins optional, Alt+1–9, icons, colours, gradients and wash
+strength, a downloads folder each, delete erases the space's store at the
+next start), the spread of every space side by side, swiping between
+spaces (sideways on the touchpad over the column), Move to Space, pins
+(squares and rows, Ctrl+W lets a pin's page go), pin folders and live
+(feed) folders, glances at pins (a picture of the page on hover) and peeks
+into folded folders and groups, tab groups, Split View up to four pages,
+floating video in Lull's own window, send links to a space, and profiles
+(changed in M4: they swap in Lull's one window, Search's "profiles in one
+window", rather than a window each). Spaces, pins, folders, groups,
+splits and profiles use Search's files and formats.
 
-Not done yet, from Search's Spaces extras: gradients and wash strength,
-profiles, link routes, the spread view of every space, swipe between
-spaces, per-space history and downloads folders; pin previews and folder
-peek.
+Differences from Search, for Windows: only links pages open in new tabs
+are sent to a space (Lull is not yet the system's browser, so there are
+no links from other apps); a glance's picture is taken while the page is
+on screen, as WebView2 does not draw hidden pages.
 
 Later: code signing (removes the SmartScreen warning), winget and Scoop
 packages, Linux backend.

@@ -31,6 +31,8 @@ mod shortcuts;
 mod store;
 mod floater;
 mod pins;
+mod profiles;
+mod routes;
 mod spaces;
 mod split;
 mod switcher;

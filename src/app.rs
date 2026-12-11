@@ -40,6 +40,9 @@ const ICON_HOST: &str = "lull-icons.example";
 const MOST_CLOSED: usize = 25;
 /// Reading mode's extraction script and sheet, from Search (MIT, see
 /// LICENSE-Search).
+/// A page's own icon links, as JSON.
+const ICON_LINKS_JS: &str = "JSON.stringify([...document.querySelectorAll('link[rel~=icon i],link[rel=\"shortcut icon\" i],link[rel=apple-touch-icon i]')].map(l=>l.href))";
+
 /// Floating video, from Search's Float.swift (see src/page/float).
 const FLOAT_WATCH: &str = include_str!("page/float/float-watch.js");
 const FLOAT_REAL: &str = include_str!("page/float/float-real.js");
@@ -177,6 +180,12 @@ struct Tab {
     scroll: Option<(f64, f64)>,
     /// The page has been stripped back to its article (reading mode).
     reader: bool,
+    /// A small picture of its page, taken as it last left the screen, for
+    /// the card on hover (data: address). Kept while it sleeps.
+    picture: String,
+    /// An icon from another site waiting for its page to load, to be
+    /// checked against the page's own links then: (address, icon, page).
+    icon_check: Option<(String, Vec<u8>, String)>,
     /// Reading mode was asked for and its script hasn't answered yet.
     reading: bool,
     /// A private tab: the number of its in-memory store, shared with the tabs
@@ -307,6 +316,8 @@ impl Tab {
             asking: false,
             scroll: None,
             reader: false,
+            picture: String::new(),
+            icon_check: None,
             reading: false,
             private: None,
             icon_inline: String::new(),
@@ -420,6 +431,11 @@ pub struct App {
     passing: std::collections::BTreeMap<ViewId, Vec<Veil>>,
     /// Every space (spaces.json), and the one on screen.
     spaces: Vec<Space>,
+    /// Every profile, and the one on screen (Search's Profiles).
+    profiles: Vec<crate::profiles::Profile>,
+    profile: String,
+    /// The space each profile was last in, to go back to it.
+    profile_last: std::collections::HashMap<String, String>,
     space: String,
     /// The rows of the spaces not on screen that have been visited: their
     /// tabs keep their pages until they sleep as any background tab does.
@@ -436,6 +452,8 @@ pub struct App {
     splits: Vec<Split>,
     /// The floating video's window, and the tab it came from.
     floater: Option<crate::floater::Floater>,
+    /// Every space's tabs side by side over the page (Search's spread).
+    spread: bool,
 }
 
 /// Posted when live folders' feeds have been fetched.
@@ -510,6 +528,9 @@ impl App {
             last_private: 0,
             passing: Default::default(),
             spaces: Vec::new(),
+            profiles: Vec::new(),
+            profile: crate::profiles::PERSONAL_ID.to_string(),
+            profile_last: std::collections::HashMap::new(),
             space: spaces::FIRST_ID.to_string(),
             parked: Default::default(),
             pins: pins::read_pins(),
@@ -518,6 +539,7 @@ impl App {
             groups: Vec::new(),
             splits: Vec::new(),
             floater: None,
+            spread: false,
         };
         app.restore();
         app.refresh_feeds();
@@ -591,9 +613,21 @@ impl App {
 
     fn restore(&mut self) {
         self.spaces = spaces::read();
+        self.profiles = crate::profiles::read();
+        // A space of a profile that has gone is Personal's again.
+        let known: Vec<String> = self.profiles.iter().map(|p| p.id.to_ascii_uppercase()).collect();
+        for s in &mut self.spaces {
+            if !known.contains(&s.profile()) {
+                s.rest.remove("profile");
+            }
+        }
         let session = Session::load().unwrap_or_default();
-        if let Some(s) = session.space.as_deref().filter(|s| self.shown_space(s)) {
-            self.space = s.to_string();
+        if let Some(s) = session.space.as_deref().and_then(|s| self.spaces.iter().find(|x| x.id == s)) {
+            self.space = s.id.clone();
+            self.profile = s.profile();
+            if !crate::profiles::is_personal(&self.profile) {
+                self.history = history::History::load_from(&crate::profiles::history_file(&self.profile));
+            }
         }
         self.folded = session.folded;
         // Asked to stay out of the way: the column starts folded.
@@ -605,9 +639,9 @@ impl App {
         self.load_row(&id, fresh);
     }
 
-    /// Whether space `id` is one this window shows.
-    fn shown_space(&self, id: &str) -> bool {
-        self.spaces.iter().any(|s| s.id == id && spaces::personal(s))
+    /// Whether a space is in the profile on screen.
+    fn in_profile(&self, s: &Space) -> bool {
+        s.profile().eq_ignore_ascii_case(&self.profile)
     }
 
     fn current_space(&self) -> Option<&Space> {
@@ -793,6 +827,33 @@ impl App {
                     f.commit();
                 }
             }
+        }
+    }
+
+    /// A picture of the pages on screen in a moment, once they have drawn.
+    fn picture_soon(&self) {
+        if self.prefs.pins_preview {
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(self.hwnd), crate::window::TIMER_PICTURE, 1200, None);
+            }
+        }
+    }
+
+    /// The pages on screen, pictured for the card on hover (Search keeps a
+    /// picture of a page for when it is not drawn): a page out of sight is
+    /// not drawn and can't be pictured, so this is done while it is shown.
+    /// Never a private page, nor a blank one; only pins unless every tab
+    /// has the card.
+    pub fn take_pictures(&mut self) {
+        let s = self.scale.max(0.01) as f64;
+        for id in self.shown_pages() {
+            let Some(t) = self.tab(id) else { continue };
+            if t.private.is_some() || t.blank() || (t.pin.is_none() && !self.prefs.tabs_preview) {
+                continue;
+            }
+            let Some(v) = t.view.as_ref() else { continue };
+            let (w, h) = ((self.card.w as f64 / s) as i32, (self.card.h as f64 / s) as i32);
+            let _ = v.picture(w.max(1), h.max(1), 260.0 / w.max(1) as f64, move |data| events::post(AppEvent::Picture(id, data)));
         }
     }
 
@@ -1302,14 +1363,235 @@ impl App {
     /// The WebView2 profile of the space on screen, if it keeps its own
     /// cookies and sign-ins.
     fn space_profile(&self) -> Option<Profile> {
-        self.current_space().and_then(|s| s.profile_name()).map(|name| Profile { name, private: false })
+        self.current_space().and_then(|s| s.profile_name(&self.profiles)).map(|name| Profile { name, private: false })
+    }
+
+    // ---- profiles (after Search's Profiles.swift) --------------------------
+
+    /// Go to a profile: the space it was last in, or its home.
+    fn profile_go(&mut self, id: &str) {
+        let Some(p) = self.profiles.iter().find(|p| p.id.eq_ignore_ascii_case(id)).cloned() else { return };
+        if p.id.eq_ignore_ascii_case(&self.profile) {
+            return;
+        }
+        let mine = |s: &str| self.spaces.iter().any(|x| x.id == s && x.profile().eq_ignore_ascii_case(&p.id));
+        let to = self
+            .profile_last
+            .get(&p.id.to_ascii_uppercase())
+            .filter(|s| mine(s))
+            .cloned()
+            .or_else(|| mine(&p.home).then(|| p.home.clone()))
+            .or_else(|| self.spaces.iter().find(|x| x.profile().eq_ignore_ascii_case(&p.id)).map(|x| x.id.clone()));
+        if let Some(to) = to {
+            self.switch_space(&to);
+        }
+    }
+
+    /// A new profile and its first space, which shares the profile's own
+    /// store: signed out of everything, with nothing in its history.
+    fn profile_new(&mut self, name: &str) {
+        let name: String = name.trim().chars().take(60).collect();
+        if name.is_empty() {
+            return;
+        }
+        let id = spaces::new_id();
+        let space = Space {
+            id: spaces::new_id(),
+            name: name.clone(),
+            colour: 0,
+            icon: Some("house".into()),
+            shares_sign_ins: Some(true),
+            rest: [("profile".to_string(), json!(id))].into_iter().collect(),
+        };
+        self.profiles.push(crate::profiles::Profile { id: id.clone(), name, home: space.id.clone(), rest: Default::default() });
+        crate::profiles::write(&self.profiles);
+        self.spaces.push(space);
+        spaces::write(&self.spaces);
+        self.profile_go(&id);
+        self.ui_dirty = true;
+    }
+
+    fn profile_rename(&mut self, id: &str, name: &str) {
+        let name: String = name.trim().chars().take(60).collect();
+        if let (false, Some(p)) = (name.is_empty(), self.profiles.iter_mut().find(|p| p.id.eq_ignore_ascii_case(id))) {
+            p.name = name;
+            crate::profiles::write(&self.profiles);
+            self.ui_dirty = true;
+        }
+    }
+
+    /// A profile and all it holds, gone: its spaces with their tabs and
+    /// pins, its cookies and sign-ins (erased at the next start) and its
+    /// history. Personal stays.
+    fn profile_delete(&mut self, id: &str) {
+        if crate::profiles::is_personal(id) || !self.profiles.iter().any(|p| p.id.eq_ignore_ascii_case(id)) {
+            return;
+        }
+        if self.profile.eq_ignore_ascii_case(id) {
+            self.profile_go(crate::profiles::PERSONAL_ID);
+        }
+        let gone: Vec<Space> = self.spaces.iter().filter(|s| s.profile().eq_ignore_ascii_case(id)).cloned().collect();
+        for s in &gone {
+            if let Some(row) = self.parked.remove(&s.id) {
+                drop(row);
+            }
+            Session::erase_space(&s.id);
+            if s.owns_store_in(&self.profiles) {
+                if let Some(name) = s.profile_name(&self.profiles) {
+                    spaces::erase_later(&name);
+                }
+            }
+            self.pins.remove(&s.id);
+            self.folders.remove(&s.id);
+            self.profile_last.remove(&s.id);
+        }
+        pins::write_pins(&self.pins);
+        pins::write_folders(&self.folders);
+        self.spaces.retain(|s| !s.profile().eq_ignore_ascii_case(id));
+        spaces::write(&self.spaces);
+        if let Some(store) = crate::profiles::store_name(id) {
+            spaces::erase_later(&store);
+        }
+        let _ = std::fs::remove_file(crate::store::file(&crate::profiles::history_file(id)));
+        self.profiles.retain(|p| !p.id.eq_ignore_ascii_case(id));
+        crate::profiles::write(&self.profiles);
+        self.prefs.spaces_links_rules.retain(|r| gone.iter().all(|s| s.id != r.space));
+        self.prefs.save();
+        self.session_dirty = true;
+        self.ui_dirty = true;
+    }
+
+    /// The space a tab is in: the one on screen, or the parked row holding it.
+    fn space_of_tab(&self, id: ViewId) -> Option<String> {
+        if self.tabs.iter().any(|t| t.id == id) {
+            return Some(self.space.clone());
+        }
+        self.parked.iter().find(|(_, p)| p.tabs.iter().any(|t| t.id == id)).map(|(k, _)| k.clone())
+    }
+
+    /// A space's row read from its file and parked, as if it had been
+    /// visited: for the spread, which shows every space's tabs.
+    fn ensure_parked(&mut self, space: &str) {
+        if space == self.space || self.parked.contains_key(space) || !self.spaces.iter().any(|s| s.id == space) {
+            return;
+        }
+        let here = Parked {
+            tabs: std::mem::take(&mut self.tabs),
+            active: self.active,
+            mru: std::mem::take(&mut self.mru),
+            groups: std::mem::take(&mut self.groups),
+            splits: std::mem::take(&mut self.splits),
+        };
+        self.load_row(space, false);
+        let row = Parked {
+            tabs: std::mem::replace(&mut self.tabs, here.tabs),
+            active: std::mem::replace(&mut self.active, here.active),
+            mru: std::mem::replace(&mut self.mru, here.mru),
+            groups: std::mem::replace(&mut self.groups, here.groups),
+            splits: std::mem::replace(&mut self.splits, here.splits),
+        };
+        self.parked.insert(space.to_string(), row);
+    }
+
+    /// Whether two spaces' pages share cookies and sign-ins: a page moved
+    /// between two that don't must load again in its new store.
+    fn same_store(&self, a: &str, b: &str) -> bool {
+        let name = |id: &str| self.spaces.iter().find(|s| s.id == id).and_then(|s| s.profile_name(&self.profiles));
+        name(a) == name(b)
+    }
+
+    /// Search's Move to Space: a tab out of its space into another, at the
+    /// end of that space's tabs. Pins stay: they are their space's own.
+    fn move_to_space(&mut self, id: ViewId, to: &str) {
+        let Some(from) = self.space_of_tab(id) else { return };
+        if from == to || !self.spaces.iter().any(|s| s.id == to) || self.tab(id).map(|t| t.pin.is_some() || t.private.is_some()).unwrap_or(true) {
+            return;
+        }
+        self.ensure_parked(to);
+        if self.floater.as_ref().map(|f| f.tab == id).unwrap_or(false) {
+            self.land(true);
+        }
+        let mut tab = if from == self.space {
+            self.leave_split(id);
+            if self.active == id {
+                // Its place in front goes to the tab used before it.
+                let next = self.mru.iter().copied().find(|t| *t != id && self.index(*t).is_some());
+                let next = next.unwrap_or_else(|| {
+                    let nid = self.new_id();
+                    self.tabs.push(Tab::new(nid, ""));
+                    nid
+                });
+                self.activate(next);
+            }
+            let Some(i) = self.index(id) else { return };
+            self.mru.retain(|t| *t != id);
+            let t = self.tabs.remove(i);
+            if let Some(v) = &t.view {
+                let _ = v.set_visible(false);
+            }
+            t
+        } else {
+            let Some(row) = self.parked.get_mut(&from) else { return };
+            let Some(i) = row.tabs.iter().position(|t| t.id == id) else { return };
+            row.splits.retain(|s| !s.contains(id));
+            row.mru.retain(|t| *t != id);
+            let t = row.tabs.remove(i);
+            if row.active == id {
+                row.active = row.mru.first().copied().or_else(|| row.tabs.first().map(|t| t.id)).unwrap_or(0);
+            }
+            t
+        };
+        tab.group = None;
+        let reload = !self.same_store(&from, to);
+        if to == self.space {
+            self.tabs.push(tab);
+            self.mru.push(id);
+        } else if let Some(row) = self.parked.get_mut(to) {
+            row.tabs.push(tab);
+            row.mru.push(id);
+        }
+        if reload {
+            // Its page belongs to the store it left: it loads again here.
+            self.unload(id);
+        }
+        self.drop_empty_groups();
+        self.layout();
+        self.session_dirty = true;
+        self.ui_dirty = true;
+    }
+
+    /// Every space's tabs side by side, for the spread.
+    fn spread_state(&self) -> Value {
+        let row = |t: &Tab| json!({
+            "id": t.id, "title": t.shown_title(), "url": t.url, "letter": t.letter(),
+            "icon": if !t.icon_inline.is_empty() { t.icon_inline.clone() } else if t.icon.is_empty() { String::new() } else { format!("https://{ICON_HOST}/{}?v={}", t.icon, t.icon_ver) },
+            "pin": t.pin.is_some(), "private": t.private.is_some(), "blank": t.blank(),
+        });
+        let list: Vec<Value> = self
+            .spaces
+            .iter()
+            .filter(|s| self.in_profile(s))
+            .map(|s| {
+                let (tabs, active): (Vec<Value>, ViewId) = if s.id == self.space {
+                    (self.tabs.iter().filter(|t| !t.blank() || t.id == self.active).map(row).collect(), self.active)
+                } else if let Some(p) = self.parked.get(&s.id) {
+                    (p.tabs.iter().filter(|t| !t.blank()).map(row).collect(), p.active)
+                } else {
+                    (vec![], 0)
+                };
+                json!({"space": s.id, "tabs": tabs, "active": active})
+            })
+            .collect();
+        json!(list)
     }
 
     /// Alt+1–9 and the dots at the foot of the column: the space's row in
     /// place of this one. The row left keeps its pages, out of sight, and
     /// sleeps as any background tab does.
+
     fn switch_space(&mut self, id: &String) {
-        if *id == self.space || !self.shown_space(id) {
+        let Some(to_profile) = self.spaces.iter().find(|s| s.id == *id).map(|s| s.profile()) else { return };
+        if *id == self.space {
             return;
         }
         if self.picking.is_some() {
@@ -1335,6 +1617,13 @@ impl App {
             splits: std::mem::take(&mut self.splits),
         };
         let left = std::mem::replace(&mut self.space, id.clone());
+        if !to_profile.eq_ignore_ascii_case(&self.profile) {
+            // Into another profile: its history in place of this one's.
+            self.history.save();
+            self.history = history::History::load_from(&crate::profiles::history_file(&to_profile));
+            self.profile_last.insert(self.profile.to_ascii_uppercase(), left.clone());
+            self.profile = to_profile;
+        }
         self.parked.insert(left, row);
         if let Some(p) = self.parked.remove(id) {
             self.tabs = p.tabs;
@@ -1379,6 +1668,10 @@ impl App {
             rest: Default::default(),
         };
         let id = made.id.clone();
+        let mut made = made;
+        if !crate::profiles::is_personal(&self.profile) {
+            made.rest.insert("profile".into(), json!(self.profile));
+        }
         self.spaces.push(made);
         spaces::write(&self.spaces);
         self.switch_space(&id);
@@ -1396,10 +1689,35 @@ impl App {
         if let Some(c) = v["colour"].as_i64().filter(|c| (0..spaces::COLOUR_NAMES.len() as i64).contains(c)) {
             self.spaces[i].colour = c;
         }
+        // Two or three colours in place of the one, and how strongly the
+        // chrome wears them, as Search keeps them in spaces.json.
+        if let Some(g) = v.get("gradient") {
+            let hex = |c: &&Value| c.as_str().map(|h| h.len() == 7 && h.starts_with('#') && h[1..].chars().all(|c| c.is_ascii_hexdigit())).unwrap_or(false);
+            let colours: Vec<Value> = g["colours"].as_array().map(|a| a.iter().filter(hex).take(3).cloned().collect()).unwrap_or_default();
+            if colours.len() >= 2 {
+                let angle = g["angle"].as_f64().filter(|a| a.is_finite()).unwrap_or(135.0).rem_euclid(360.0);
+                self.spaces[i].rest.insert("gradient".into(), json!({"colours": colours, "angle": angle, "grain": g["grain"].as_bool().unwrap_or(false)}));
+            } else {
+                self.spaces[i].rest.remove("gradient");
+            }
+        }
+        if let Some(st) = v.get("strength") {
+            match st.as_str().filter(|s| ["rich", "vivid", "bold"].contains(s)) {
+                Some(s) => {
+                    self.spaces[i].rest.insert("strength".into(), json!(s));
+                }
+                None => {
+                    self.spaces[i].rest.remove("strength");
+                }
+            }
+        }
         if let Some(to) = v["to"].as_u64() {
-            let s = self.spaces.remove(i);
-            let to = (to as usize).min(self.spaces.len());
-            self.spaces.insert(to, s);
+            // `to` counts the profile's own spaces: the place of the one there.
+            let mine: Vec<usize> = (0..self.spaces.len()).filter(|&k| self.in_profile(&self.spaces[k])).collect();
+            if let Some(&at) = mine.get(to as usize) {
+                let s = self.spaces.remove(i);
+                self.spaces.insert(at.min(self.spaces.len()), s);
+            }
         }
         spaces::write(&self.spaces);
         self.ui_dirty = true;
@@ -1409,13 +1727,13 @@ impl App {
     /// window keeps at least one. The first space's file is emptied rather
     /// than removed: it is the session there was before spaces.
     fn delete_space(&mut self, id: &String) {
-        let shown = self.spaces.iter().filter(|s| spaces::personal(s)).count();
+        let shown = self.spaces.iter().filter(|s| self.in_profile(s)).count();
         let Some(space) = self.spaces.iter().find(|s| s.id == *id).cloned() else { return };
         if shown <= 1 {
             return;
         }
         if self.space == *id {
-            let next = self.spaces.iter().find(|s| s.id != *id && spaces::personal(s)).map(|s| s.id.clone());
+            let next = self.spaces.iter().find(|s| s.id != *id && self.in_profile(s)).map(|s| s.id.clone());
             if let Some(next) = next {
                 self.switch_space(&next);
             }
@@ -1436,8 +1754,17 @@ impl App {
         } else {
             Session::erase_space(id);
         }
-        if let Some(profile) = space.profile_name() {
-            spaces::erase_later(&profile);
+        if space.owns_store_in(&self.profiles) {
+            if let Some(profile) = space.profile_name(&self.profiles) {
+                spaces::erase_later(&profile);
+            }
+        }
+        // The profile's home gone: the next of its spaces is the home.
+        let p = space.profile();
+        let next = self.spaces.iter().find(|s| s.profile() == p).map(|s| s.id.clone());
+        if let (Some(next), Some(pr)) = (next, self.profiles.iter_mut().find(|x| x.id.eq_ignore_ascii_case(&p) && x.home == *id)) {
+            pr.home = next;
+            crate::profiles::write(&self.profiles);
         }
         self.session_dirty = true;
         self.ui_dirty = true;
@@ -1594,6 +1921,7 @@ impl App {
         if self.floater.as_ref().map(|f| f.tab == id).unwrap_or(false) {
             self.land(false);
         }
+        self.picture_soon();
         let was_shown = self.shown_pages();
         if id != self.active {
             if self.picking.is_some() {
@@ -2187,6 +2515,32 @@ impl App {
             AppEvent::VeilShown(id, host, selector, json) => self.veil_shown(id, &host, &selector, &json),
             AppEvent::Float(a) => self.float_act(a),
             AppEvent::FloatAnswer(id, json) => self.float_answer(id, &json),
+            AppEvent::Picture(id, data) => {
+                if let Some(t) = self.tab_mut(id) {
+                    t.picture = format!("data:image/jpeg;base64,{data}");
+                }
+            }
+            AppEvent::IconLinks(id, uri, png, page, links) => {
+                let listed: Vec<String> = serde_json::from_str(&links).unwrap_or_default();
+                if listed.is_empty() && self.tab(id).map(|t| t.loading).unwrap_or(false) {
+                    // Asked before the page's head was read: again once it has loaded.
+                    if let Some(t) = self.tab_mut(id) {
+                        t.icon_check = Some((uri, png, page));
+                    }
+                    return;
+                }
+                // Its own link, or (a page swapping its icon for the dark
+                // one as it starts) an icon from the same host.
+                let host = |u: &str| address::parts(u).map(|p| p.host.to_ascii_lowercase());
+                if listed.iter().any(|l| *l == uri || (host(l).is_some() && host(l) == host(&uri))) {
+                    self.on_favicon_checked(id, &uri, Some(png), &page);
+                } else if let Some(t) = self.tab_mut(id) {
+                    dlog!("favicon {} refused for {}: the page links {}", uri, page, links);
+                    t.icon.clear();
+                    t.icon_inline.clear();
+                }
+                self.ui_dirty = true;
+            }
             AppEvent::PopupFocus(h) => {
                 if let Some(p) = self.popups.iter().find(|p| p.hwnd.0 as isize == h) {
                     p.focus();
@@ -2218,6 +2572,9 @@ impl App {
     pub fn settle(&mut self) {
         if self.ui_dirty {
             self.ui_dirty = false;
+            // Downloads land in the space on screen's own folder, if it has one.
+            let folder = self.spaces.iter().find(|s| s.id == self.space).and_then(|s| s.rest.get("downloads")).and_then(Value::as_str).map(std::path::PathBuf::from);
+            crate::engine::set_downloads_folder(folder);
             self.push_state();
         }
         if self.session_dirty {
@@ -2390,6 +2747,13 @@ impl App {
                     return;
                 }
                 let changed = history::key_of(&t.recorded) != history::key_of(&url);
+                let host = |u: &str| address::parts(u).map(|p| p.host.to_ascii_lowercase());
+                if host(&t.url) != host(&url) {
+                    // Another site: the last one's icon is not its own, and
+                    // a site with none sends no word to clear it.
+                    t.icon.clear();
+                    t.icon_inline.clear();
+                }
                 t.url = url.clone();
                 if changed {
                     t.recorded = url.clone();
@@ -2427,6 +2791,19 @@ impl App {
                 }
             }
             ViewEvent::Loading(on) => {
+                if !on && self.shown_pages().contains(&id) {
+                    self.picture_soon();
+                }
+                if !on {
+                    if let Some((uri, png, page)) = self.tab_mut(id).and_then(|t| t.icon_check.take()) {
+                        if let Some(view) = self.tab(id).and_then(|t| t.view.as_ref()) {
+                            let _ = view.eval(ICON_LINKS_JS, move |json| {
+                                let links = serde_json::from_str::<String>(&json).unwrap_or_default();
+                                events::post(AppEvent::IconLinks(id, uri, png, page, links));
+                            });
+                        }
+                    }
+                }
                 let Some(t) = self.tab_mut(id) else { return };
                 t.loading = on;
                 if !on {
@@ -2454,7 +2831,7 @@ impl App {
                     let _ = v.nav_list(move |json| events::post(AppEvent::View(id, ViewEvent::NavList(json))));
                 }
             }
-            ViewEvent::Favicon { uri, png } => self.on_favicon(id, &uri, png),
+            ViewEvent::Favicon { uri, png, page } => self.on_favicon(id, &uri, png, &page),
             ViewEvent::Audio(on) => {
                 let Some(t) = self.tab_mut(id) else { return };
                 t.audible = on;
@@ -2588,10 +2965,48 @@ impl App {
         }
     }
 
-    fn on_favicon(&mut self, id: ViewId, uri: &str, png: Option<Vec<u8>>) {
+    fn on_favicon(&mut self, id: ViewId, uri: &str, png: Option<Vec<u8>>, page: &str) {
         let Some(t) = self.tab_mut(id) else { return };
-        if uri.is_empty() {
+        let host = |u: &str| address::parts(u).map(|p| p.host.to_ascii_lowercase());
+        // Only for the site the tab is on: an icon that took its time
+        // arriving after the tab moved on is the last site's.
+        if page.is_empty() || host(page) != host(&t.url) {
+            return;
+        }
+        // No icon, or one that says so ("data:,", as example.com has):
+        // WebView2 answers that with whatever icon it last had to hand.
+        let empty_data = uri.starts_with("data:") && uri.split_once(',').map(|(_, d)| d.trim().is_empty()).unwrap_or(true);
+        if uri.is_empty() || empty_data {
             t.icon.clear();
+            t.icon_inline.clear();
+            return;
+        }
+        // An icon from another site than the page's: WebView2 has been seen
+        // to give one site's icon to another that names none of its own
+        // (example.com got w3schools'). Kept only if the page links to it.
+        let site = |u: &str| {
+            let h = host(u).unwrap_or_default();
+            let parts: Vec<&str> = h.rsplit('.').take(2).collect();
+            parts.into_iter().rev().collect::<Vec<_>>().join(".")
+        };
+        if uri.starts_with("http") && site(uri) != site(page) {
+            let Some(png) = png else { return };
+            if let Some(view) = t.view.as_ref() {
+                let (uri, page) = (uri.to_string(), page.to_string());
+                let _ = view.eval(ICON_LINKS_JS, move |json| {
+                    let links = serde_json::from_str::<String>(&json).unwrap_or_default();
+                    events::post(AppEvent::IconLinks(id, uri, png, page, links));
+                });
+            }
+            return;
+        }
+        self.on_favicon_checked(id, uri, png, page);
+    }
+
+    /// The icon, believed: kept with the tab (private) or written down.
+    fn on_favicon_checked(&mut self, id: ViewId, _uri: &str, png: Option<Vec<u8>>, page: &str) {
+        let Some(t) = self.tab_mut(id) else { return };
+        if address::parts(page).map(|p| p.host) != address::parts(&t.url).map(|p| p.host) {
             return;
         }
         let Some(png) = png else { return };
@@ -2728,6 +3143,21 @@ impl App {
             let private = self.tab(id).and_then(|t| t.private);
             self.open_popup(req, private);
             return;
+        }
+        // A rule sends the link to another space: it opens there, in front.
+        if self.prefs.spaces_links && self.tab(id).map(|t| t.private.is_none()).unwrap_or(false) {
+            let to = crate::routes::matching(&req.uri, &self.prefs.spaces_links_rules).map(|r| r.space.clone());
+            let here = self.space_of_tab(id);
+            if let Some(to) = to.filter(|to| Some(to) != here.as_ref() && self.spaces.iter().any(|s| &s.id == to)) {
+                let uri = req.uri.clone();
+                drop(req); // the page's own window is not made
+                self.switch_space(&to);
+                if self.space == to {
+                    let nid = self.add_tab(&uri, None, false);
+                    self.activate(nid);
+                }
+                return;
+            }
         }
         let nid = self.add_tab(&req.uri.clone(), Some(id), false);
         if let Some(t) = self.tab_mut(nid) {
@@ -2962,7 +3392,7 @@ impl App {
             Command::NewPrivateTab => self.new_private_tab(),
             Command::SplitView => self.split_key(),
             Command::Space(n) => {
-                let shown: Vec<String> = self.spaces.iter().filter(|s| spaces::personal(s)).map(|s| s.id.clone()).collect();
+                let shown: Vec<String> = self.spaces.iter().filter(|s| self.in_profile(s)).map(|s| s.id.clone()).collect();
                 if let Some(id) = shown.get(n) {
                     self.switch_space(id);
                 }
@@ -3395,6 +3825,16 @@ impl App {
                     }
                 }
                 "filtersUpdate" => self.filters_start(true),
+                "profileNew" | "profileRename" | "profileDelete" => {
+                    let id = v["id"].as_str().unwrap_or("").to_string();
+                    let name = v["name"].as_str().unwrap_or("").to_string();
+                    match t {
+                        "profileNew" => self.profile_new(&name),
+                        "profileRename" => self.profile_rename(&id, &name),
+                        _ => self.profile_delete(&id),
+                    }
+                    self.push_prefs_to_settings();
+                }
                 "set" => {
                     let key = v["key"].as_str().unwrap_or("");
                     let lists_before = self.prefs.shield_lists.clone();
@@ -3525,6 +3965,57 @@ impl App {
             }
             "newTab" => self.new_tab(),
             "newPrivateTab" => self.new_private_tab(),
+            "preview" => {
+                // The card on hover: the picture kept, if any.
+                if let Some(id) = v["id"].as_u64().map(|i| i as ViewId) {
+                    if let Some(t) = self.tab(id) {
+                        let pic = if t.private.is_none() { t.picture.clone() } else { String::new() };
+                        self.post_ui(json!({"t": "preview", "id": id, "picture": pic}));
+                    }
+                }
+            }
+            "profileGo" => {
+                if let Some(id) = v["id"].as_str() {
+                    self.profile_go(id);
+                }
+            }
+            "profileNew" => self.profile_new(v["name"].as_str().unwrap_or("")),
+            "profileRename" => {
+                if let (Some(id), Some(name)) = (v["id"].as_str(), v["name"].as_str()) {
+                    self.profile_rename(id, name);
+                }
+            }
+            "profileDelete" => {
+                if let Some(id) = v["id"].as_str() {
+                    self.profile_delete(id);
+                }
+            }
+            "spread" => {
+                self.spread = v["on"].as_bool().unwrap_or(!self.spread);
+                if self.spread {
+                    let ids: Vec<String> = self.spaces.iter().filter(|s| self.in_profile(s)).map(|s| s.id.clone()).collect();
+                    for s in ids {
+                        self.ensure_parked(&s);
+                    }
+                }
+                self.ui_dirty = true;
+            }
+            "spreadGo" => {
+                // A tab in the spread: its space, and it, in front.
+                if let Some(id) = v["id"].as_u64().map(|i| i as ViewId) {
+                    if let Some(space) = self.space_of_tab(id) {
+                        self.spread = false;
+                        self.switch_space(&space);
+                        self.activate(id);
+                        self.ui_dirty = true;
+                    }
+                }
+            }
+            "toSpace" => {
+                if let (Some(id), Some(to)) = (v["id"].as_u64().map(|i| i as ViewId), v["space"].as_str()) {
+                    self.move_to_space(id, to);
+                }
+            }
             "pin" => {
                 if let Some(id) = v["id"].as_u64() {
                     self.pin(id as ViewId);
@@ -3618,6 +4109,31 @@ impl App {
             "spaceNew" => {
                 let name = v["name"].as_str().unwrap_or("").trim().to_string();
                 self.add_space(if name.is_empty() { "Space".into() } else { name }, v["shares"].as_bool().unwrap_or(true));
+            }
+            "spaceDownloads" => {
+                // A folder of its own for the space's downloads, or back to
+                // the usual one.
+                if let Some(id) = v["id"].as_str().map(str::to_string) {
+                    let chosen = if v["clear"].as_bool() == Some(true) {
+                        Some(None)
+                    } else if cfg!(debug_assertions) && v["path"].is_string() {
+                        Some(v["path"].as_str().map(str::to_string))
+                    } else {
+                        crate::window::pick_folder(self.hwnd, "Downloads for this space").map(Some)
+                    };
+                    if let (Some(chosen), Some(i)) = (chosen, self.spaces.iter().position(|s| s.id == id)) {
+                        match chosen {
+                            Some(p) => {
+                                self.spaces[i].rest.insert("downloads".into(), json!(p));
+                            }
+                            None => {
+                                self.spaces[i].rest.remove("downloads");
+                            }
+                        }
+                        spaces::write(&self.spaces);
+                        self.ui_dirty = true;
+                    }
+                }
             }
             "spaceEdit" => {
                 if let Some(id) = v["id"].as_str() {
@@ -3818,7 +4334,12 @@ impl App {
         if let Some(s) = &self.settings {
             let engines: Vec<Value> =
                 address::ENGINES.iter().map(|e| json!({"key": e.0, "name": e.1})).collect();
-            s.post(&json!({"t": "prefs", "prefs": self.prefs, "engines": engines, "filters": self.filters}).to_string());
+            // With several profiles, each space named after its profile too.
+            let several = self.profiles.len() > 1;
+            let pname = |id: &str| self.profiles.iter().find(|p| p.id.eq_ignore_ascii_case(id)).map(|p| p.name.clone()).unwrap_or_default();
+            let spaces: Vec<Value> = self.spaces.iter().map(|s| json!({"id": s.id, "name": if several { format!("{} › {}", pname(&s.profile()), s.name) } else { s.name.clone() }})).collect();
+            let profiles: Vec<Value> = self.profiles.iter().map(|p| json!({"id": p.id, "name": p.name, "personal": p.is_personal(), "current": p.id.eq_ignore_ascii_case(&self.profile)})).collect();
+            s.post(&json!({"t": "prefs", "prefs": self.prefs, "engines": engines, "filters": self.filters, "spaces": spaces, "profiles": profiles}).to_string());
         }
     }
 
@@ -3876,6 +4397,7 @@ impl App {
                     "audible": t.audible,
                     "blocked": t.blocked,
                     "named": t.name.is_some(),
+                    "touched": t.touched,
                 })
             })
             .collect();
@@ -3886,6 +4408,7 @@ impl App {
         let state = json!({
             "t": "state",
             "tabs": tabs,
+            "spread": if self.spread { self.spread_state() } else { Value::Null },
             "active": self.active,
             "back": active.map(|t| t.can_back()).unwrap_or(false),
             "forward": active.map(|t| t.can_forward()).unwrap_or(false),
@@ -3914,9 +4437,13 @@ impl App {
                     "axis": if sp.axis == split::Axis::Horizontal { "horizontal" } else { "vertical" },
                 })
             }),
-            "spaces": self.spaces.iter().filter(|s| spaces::personal(s)).map(|s| json!({
+            "profiles": if self.profiles.len() > 1 { json!(self.profiles.iter().map(|p| json!({"id": p.id, "name": p.name, "personal": p.is_personal()})).collect::<Vec<_>>()) } else { Value::Null },
+            "profile": self.profile,
+            "spaces": self.spaces.iter().filter(|s| self.in_profile(s)).map(|s| json!({
                 "id": s.id, "name": s.name, "glyph": s.glyph(), "icon": s.symbol(),
-                "colour": s.colour, "own": s.owns_store(), "first": s.is_first(),
+                "colour": s.colour, "own": s.owns_store_in(&self.profiles), "first": s.is_first(),
+                "gradient": s.rest.get("gradient"), "strength": s.rest.get("strength"),
+                "downloads": s.rest.get("downloads"),
             })).collect::<Vec<_>>(),
             "icons": spaces::ICONS.iter().map(|(n, label, g)| json!([n, label, g])).collect::<Vec<_>>(),
             "colours": spaces::COLOUR_NAMES,

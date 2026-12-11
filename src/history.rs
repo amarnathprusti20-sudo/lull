@@ -25,6 +25,8 @@ pub struct Visit {
 
 #[derive(Default)]
 pub struct History {
+    /// Its file: history.json, or a profile's own (profiles::history_file).
+    file: String,
     visits: Vec<Visit>,
     index: HashMap<String, usize>,
     pub dirty: bool,
@@ -90,16 +92,19 @@ fn fit(needle: &str, words: &[&str], key: &str, findable: &str) -> Option<f64> {
 
 impl History {
     pub fn load() -> Self {
-        let visits: Vec<Visit> =
-            crate::store::read_json(&crate::store::file("history.json")).unwrap_or_default();
-        let mut h = History { visits, ..Default::default() };
+        Self::load_from("history.json")
+    }
+
+    pub fn load_from(file: &str) -> Self {
+        let visits: Vec<Visit> = crate::store::read_json(&crate::store::file(file)).unwrap_or_default();
+        let mut h = History { file: file.to_string(), visits, ..Default::default() };
         h.reindex();
         h
     }
 
     pub fn save(&mut self) {
         if self.dirty {
-            crate::store::write_json(&crate::store::file("history.json"), &self.visits);
+            crate::store::write_json(&crate::store::file(if self.file.is_empty() { "history.json" } else { &self.file }), &self.visits);
             self.dirty = false;
         }
     }

@@ -1,3 +1,4 @@
+// From Search for Mac's Float.swift by Office Commun (MIT, see LICENSE-Search).
 (function () {
   if (!document.documentElement.classList.contains('office-floating')) {
     window.__officeFloatGone = null;

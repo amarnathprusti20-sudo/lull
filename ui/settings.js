@@ -6,9 +6,9 @@
 const wv = window.chrome && window.chrome.webview;
 const post = m => wv && wv.postMessage(m);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
-let P = null, ENGINES = [], FILTERS = null;
+let P = null, ENGINES = [], FILTERS = null, SPACES = [], PROFILES = [];
 // What is being typed, kept across redraws.
-const typing = { site: '', list: '', mine: null };
+const typing = { site: '', list: '', mine: null, route: '', profile: '' };
 
 const set = (key, value) => post({ t: 'set', key, value });
 
@@ -169,6 +169,72 @@ function group(title, items) {
   return frag;
 }
 
+/// Profiles: separate browsers in one Lull, each with its own spaces,
+/// sign-ins and history. Switched from the badge in the column once there
+/// are two.
+function profiles() {
+  const rows = [];
+  if (PROFILES.length > 1) {
+    for (const p of PROFILES) {
+      const box = el('div'); box.style.display = 'flex'; box.style.gap = '8px'; box.style.alignItems = 'center';
+      const name = el('input'); name.type = 'text'; name.value = p.name; name.maxLength = 60;
+      name.onchange = () => { const v = name.value.trim(); if (v) post({ t: 'profileRename', id: p.id, name: v }); };
+      box.append(name);
+      if (!p.personal) {
+        const del = el('button', 'pill', 'Delete…');
+        del.onclick = () => {
+          if (del.dataset.sure) { post({ t: 'profileDelete', id: p.id }); return; }
+          del.dataset.sure = '1'; del.textContent = 'Delete for good';
+          del.classList.add('danger');
+        };
+        box.append(del);
+      }
+      rows.push(item(p.name + (p.current ? ' (showing)' : ''), p.personal ? 'Everything from before profiles' : 'Deleting erases its spaces, tabs, sign-ins and history', box, { sub: true }));
+    }
+  }
+  const add = el('div'); add.style.display = 'flex'; add.style.gap = '8px'; add.style.alignItems = 'center';
+  const name = el('input'); name.type = 'text'; name.id = 'profile-name'; name.placeholder = 'School'; name.maxLength = 60; name.value = typing.profile;
+  name.oninput = () => { typing.profile = name.value; };
+  const go = el('button', 'pill', 'New Profile');
+  go.onclick = () => { const v = name.value.trim(); if (!v) return; typing.profile = ''; post({ t: 'profileNew', name: v }); };
+  name.onkeydown = e => { if (e.key === 'Enter') go.onclick(); };
+  add.append(name, go);
+  rows.unshift(item('New profile', 'A separate set of spaces with its own sign-ins and history. Lull swaps between profiles in its one window', add));
+  return rows;
+}
+
+/// Send links to a space: each site and its space, and a line to add one.
+function routes() {
+  const rules = P['spaces.links.rules'] || [];
+  const rows = [item('Send links to a space', 'A link a page opens in a new tab goes to the space its site is set to, with that space\'s sign-ins', toggle('spaces.links'))];
+  if (!P['spaces.links']) return rows;
+  const spaceSelect = (current, pick) => {
+    const s = el('select');
+    for (const sp of SPACES) { const o = el('option', null, sp.name); o.value = sp.id; if (sp.id === current) o.selected = true; s.append(o); }
+    s.onchange = () => pick(s.value);
+    return s;
+  };
+  rules.forEach((r, i) => {
+    const box = el('div'); box.style.display = 'flex'; box.style.gap = '8px'; box.style.alignItems = 'center';
+    const gone = !SPACES.some(s => s.id === r.space);
+    const sel = spaceSelect(r.space, v => set('spaces.links.rules', rules.map((x, k) => k === i ? { ...x, space: v } : x)));
+    const rm = el('button', 'pill', 'Remove'); rm.onclick = () => set('spaces.links.rules', rules.filter((_, k) => k !== i));
+    box.append(sel, rm);
+    rows.push(item(r.site, gone ? 'Its space has gone: links open as usual' : 'And everything under it', box, { sub: true }));
+  });
+  const add = el('div'); add.style.display = 'flex'; add.style.gap = '8px'; add.style.alignItems = 'center';
+  const site = el('input'); site.type = 'text'; site.id = 'route-site'; site.placeholder = 'notion.so'; site.value = typing.route;
+  site.oninput = () => { typing.route = site.value; };
+  let to = SPACES[0] && SPACES[0].id;
+  const sel = spaceSelect(to, v => { to = v; });
+  const go = el('button', 'pill', 'Add');
+  go.onclick = () => { const v = site.value.trim(); if (!v || !to) return; typing.route = ''; set('spaces.links.rules', rules.concat([{ site: v, space: to }])); };
+  site.onkeydown = e => { if (e.key === 'Enter') go.onclick(); };
+  add.append(site, sel, go);
+  rows.push(item('Add a site', null, add, { sub: true }));
+  return rows;
+}
+
 function render() {
   const page = document.getElementById('page');
   const focused = document.activeElement && document.activeElement.id;
@@ -248,9 +314,14 @@ function render() {
     group('Blocking', blocking()),
     group('Pages', [
       item('Reading mode follows light and dark', 'Its own light and dark in the corner of an article; off, articles are always light', toggle('reader.follows')),
+      item('Preview pins on hover', 'Rest on a pin for a card with a picture of its page as you last left it', toggle('pins.preview')),
+      item('Preview every tab on hover', null, toggle('tabs.preview'), { sub: true }),
+      item('Peek into folded folders and groups', 'Rest on a folded heading to see its pages beside the column', toggle('pins.peek')),
       item('Float a playing video when you leave its tab', 'It keeps playing in a small window above everything. Double-click it to go back', toggle('float.leave')),
       item('Move and resize with Hide Elements', 'Drag what is outlined to move it, its right or bottom edge to resize it. A click still hides', toggle('hiding.shapes')),
     ]),
+    group('Profiles', profiles()),
+    group('Send Links to a Space', routes()),
     group('Opening', [
       item('When Lull opens', 'Your last tabs come back as they were, or a new tab on its own',
         seg([[false, 'Last session'], [true, 'New tab']], !!P['start.fresh'], v => set('start.fresh', v))),
@@ -273,7 +344,7 @@ wv && wv.addEventListener('message', e => {
   const m = e.data;
   if (m.t === 'prefs') {
     if (P && P['shield.myFilters'] !== m.prefs['shield.myFilters']) typing.mine = null;
-    P = m.prefs; ENGINES = m.engines; FILTERS = m.filters; render();
+    P = m.prefs; ENGINES = m.engines; FILTERS = m.filters; SPACES = m.spaces || []; PROFILES = m.profiles || []; render();
   }
   else if (m.t === 'win') {
     const b = document.querySelector('#band .door[data-a=max]');

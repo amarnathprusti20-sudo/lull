@@ -1,3 +1,4 @@
+// From Search for Mac's Float.swift by Office Commun (MIT, see LICENSE-Search).
 window.__officeFloatOnly = function (v) {
   var heard = window.__officeFloatHeard ? window.__officeFloatHeard(v) : (!v.muted && v.volume > 0);
   if (!heard) return false;

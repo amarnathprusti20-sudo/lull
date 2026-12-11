@@ -42,6 +42,7 @@ wv && wv.addEventListener('message', e => {
   else if (m.t === 'closeField') closeField(true);
   else if (m.t === 'rewind') gotRewind(m);
   else if (m.t === 'notice') notice(m.text);
+  else if (m.t === 'preview') gotPreview(m);
 });
 
 const active = () => S && S.tabs.find(t => t.id === S.active);
@@ -736,6 +737,7 @@ function tabMenu(id, x, y) {
     null,
     inSplit(id) ? ['Remove from Split View', () => post({ t: 'splitLeave', id }), true]
       : ['Open in Split View', () => post({ t: 'splitAdd', id }), id !== S.active && !(S.split && S.split.full)],
+    ['Move to Space…', () => setTimeout(() => showMenu(x, y, (S.spaces || []).filter(sp => sp.id !== S.space).map(sp => [sp.name, () => post({ t: 'toSpace', id, space: sp.id }), true])), 0), (S.spaces || []).length > 1 && page && !t.pin && !t.private],
     null,
     ['Copy Address', () => post({ t: 'copy', id, kind: 'address' }), page],
     ['Copy as Markdown Link', () => post({ t: 'copy', id, kind: 'markdown' }), page],
@@ -1196,12 +1198,12 @@ function sendRegions() {
     R.min = rect(panel.querySelector('.cap.min'));
     R.max = rect(panel.querySelector('.cap.max'));
     R.close = rect(panel.querySelector('.cap.close'));
-    for (const e of ['#menu', '#chip', '#look', '#notice', '#veils', '#spacecard', '#pop', '#sensor.on']) {
+    for (const e of ['#menu', '#chip', '#look', '#notice', '#veils', '#spacecard', '#pop', '#sensor.on', '#peek']) {
       const n = $(e); if (n && !n.hidden) { const r = rect(n); if (r) R.capture.push(r); }
     }
     if (ui.slide) { const r = rect(panel); if (r) R.capture.push(r); }
     for (const d of ui.seams || []) { const r = rect(d); if (r) R.capture.push(r); }
-    R.full = ui.menu || !!(ui.field && ui.field.kind !== 'blank') || ui.renaming != null || !!ui.spaceCard;
+    R.full = ui.menu || !!(ui.field && ui.field.kind !== 'blank') || ui.renaming != null || !!ui.spaceCard || !!ui.spread;
   }
   const json = JSON.stringify(R);
   if (json === ui.regions) return;
@@ -1222,40 +1224,219 @@ const SPACE_RGB = [null, '66,133,245', '51,168,115', '245,158,51', '230,84,102',
 
 function spaceOf(id) { return (S.spaces || []).find(s => s.id === id); }
 
+// Colour maths after Search's SpaceGradient.swift (MIT, see LICENSE-Search).
+const Lab = {
+  fromRgb(r, g, b) {
+    const lin = c => c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    const [lr, lg, lb] = [lin(r), lin(g), lin(b)];
+    const l = Math.cbrt(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb);
+    const m = Math.cbrt(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb);
+    const s = Math.cbrt(0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb);
+    return { L: 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s, a: 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s, b: 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s };
+  },
+  fromHex(h) {
+    const t = String(h || '').trim().replace(/^#/, '');
+    if (!/^[0-9a-f]{6}$/i.test(t)) return null;
+    const v = parseInt(t, 16);
+    return Lab.fromRgb(((v >> 16) & 255) / 255, ((v >> 8) & 255) / 255, (v & 255) / 255);
+  },
+  lch(L, C, hue) { const h = hue * Math.PI / 180; return { L, a: C * Math.cos(h), b: C * Math.sin(h) }; },
+  chroma: c => Math.hypot(c.a, c.b),
+  linear(c) {
+    const l = Math.pow(c.L + 0.3963377774 * c.a + 0.2158037573 * c.b, 3);
+    const m = Math.pow(c.L - 0.1055613458 * c.a - 0.0638541728 * c.b, 3);
+    const s = Math.pow(c.L - 0.0894841775 * c.a - 1.2914855480 * c.b, 3);
+    return [4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s, -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s, -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s];
+  },
+  hex(c) {
+    const ok = x => Lab.linear(x).every(v => v >= -1e-6 && v <= 1 + 1e-6);
+    let col = c;
+    if (!ok(c)) {
+      let lo = 0, hi = 1;
+      for (let i = 0; i < 16; i++) { const mid = (lo + hi) / 2; if (ok({ L: c.L, a: c.a * mid, b: c.b * mid })) lo = mid; else hi = mid; }
+      col = { L: c.L, a: c.a * lo, b: c.b * lo };
+    }
+    const enc = v => { v = Math.min(Math.max(v, 0), 1); return v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - 0.055; };
+    return '#' + Lab.linear(col).map(v => Math.round(enc(v) * 255).toString(16).padStart(2, '0')).join('').toUpperCase();
+  },
+  held(c) {
+    const L = Math.min(Math.max(c.L, 0.56), 0.80), ch = Lab.chroma(c), k = ch > 0.20 ? 0.20 / ch : 1;
+    return { L, a: c.a * k, b: c.b * k };
+  },
+  mix(x, y, t) {
+    const out = { L: x.L + (y.L - x.L) * t, a: x.a + (y.a - x.a) * t, b: x.b + (y.b - x.b) * t };
+    const want = Lab.chroma(x) + (Lab.chroma(y) - Lab.chroma(x)) * t, has = Lab.chroma(out);
+    if (has > 1e-4) { out.a *= want / has; out.b *= want / has; }
+    return out;
+  },
+  along(list, t) {
+    if (list.length < 2) return list[0];
+    const spot = Math.min(Math.max(t, 0), 1) * (list.length - 1), at = Math.min(Math.floor(spot), list.length - 2);
+    return Lab.mix(list[at], list[at + 1], spot - at);
+  },
+};
+
+const STRENGTHS = ['subtle', 'rich', 'vivid', 'bold'];
+const Strength = {
+  opacity(s, dark) { return { subtle: dark ? 0.11 : 0.07, rich: dark ? 0.22 : 0.18, vivid: dark ? 0.40 : 0.30, bold: dark ? 0.72 : 0.86 }[s] ?? (dark ? 0.11 : 0.07); },
+  tone(s, c, dark) {
+    const [boost, lo, hi] = { subtle: [1, 0, 1], rich: [1.15, 0, dark ? 0.72 : 1], vivid: [1.3, dark ? 0.48 : 0.62, dark ? 0.58 : 1], bold: [1.6, dark ? 0.40 : 0.66, dark ? 0.52 : 0.82] }[s] || [1, 0, 1];
+    const ch = Lab.chroma(c), want = Math.min(ch * boost, Math.max(ch, 0.20)), k = ch > 1e-9 ? want / ch : 1;
+    return { L: Math.min(Math.max(c.L, lo), hi), a: c.a * k, b: c.b * k };
+  },
+  grain(s, dark) { const base = dark ? 0.04 : 0.035; return base * ({ subtle: 1, rich: 1.25, vivid: 1.5, bold: 1.75 }[s] || 1); },
+};
+
+/// Search's twelve hues at one lightness and chroma, and two quiet ones.
+const SWATCHES = [['Red', 25], ['Orange', 55], ['Amber', 85], ['Lime', 125], ['Green', 150], ['Teal', 185], ['Cyan', 215], ['Blue', 250], ['Indigo', 275], ['Violet', 300], ['Magenta', 330], ['Pink', 355]]
+  .map(([n, h]) => [n, Lab.hex(Lab.lch(0.70, 0.14, h))]).concat([['Graphite', Lab.hex(Lab.lch(0.62, 0.015, 260))], ['Sand', Lab.hex(Lab.lch(0.78, 0.045, 75))]]);
+const sw = n => SWATCHES.find(s => s[0] === n)[1];
+const PRESETS = [['Sunrise', ['Amber', 'Pink']], ['Lagoon', ['Teal', 'Blue']], ['Orchard', ['Lime', 'Teal']], ['Dusk', ['Indigo', 'Magenta', 'Orange']], ['Glacier', ['Cyan', 'Indigo']], ['Ember', ['Red', 'Amber']]]
+  .map(([n, cs]) => [n, { colours: cs.map(sw), angle: 135, grain: false }]);
+const SPACE_RGB_UNIT = [null, [0.26, 0.52, 0.96], [0.20, 0.66, 0.45], [0.96, 0.62, 0.20], [0.90, 0.33, 0.40], [0.62, 0.40, 0.90]];
+
+/// A gradient's colours as drawn: the first three that read, held.
+function drawn(g) { return ((g && g.colours) || []).map(Lab.fromHex).filter(Boolean).slice(0, 3).map(Lab.held); }
+
+/// The colour a space's dot wears: its gradient's first, or its colour.
+function spaceTint(sp) {
+  const d = drawn(sp.gradient);
+  if (d.length >= 2) return Lab.hex(d[0]);
+  return SPACE_RGB[sp.colour] ? `rgb(${SPACE_RGB[sp.colour]})` : null;
+}
+
+const GRAIN = "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 .5  0 0 0 0 .5  0 0 0 0 .5  0 0 0 1.4 -.45'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E\")";
+
+/// The space's colour or gradient over the chrome (the frame round the
+/// page, the column, the strip), never over the page.
 function washFrame() {
   const b = document.body;
   b.style.removeProperty('--frame');
+  let w = $('#wash');
+  if (!w) { w = el('div'); w.id = 'wash'; hole.after(w); }
   const sp = spaceOf(S.space);
-  const rgb = sp && SPACE_RGB[sp.colour];
-  if (!rgb) return;
-  const base = getComputedStyle(b).getPropertyValue('--frame').trim();
   const dark = matchMedia('(prefers-color-scheme: dark)').matches;
-  b.style.setProperty('--frame', `color-mix(in srgb, rgb(${rgb}) ${dark ? 11 : 7}%, ${base})`);
+  const strength = (sp && sp.strength) || 'subtle';
+  const d = sp ? drawn(sp.gradient) : [];
+  w.hidden = !(sp && d.length >= 2);
+  if (!sp) return;
+  if (d.length >= 2) {
+    const toned = d.map(c => Strength.tone(strength, c, dark));
+    const stops = Array.from({ length: 24 }, (_, i) => `${Lab.hex(Lab.along(toned, i / 23))} ${(i / 23 * 100).toFixed(1)}%`).join(', ');
+    const layers = [`linear-gradient(${sp.gradient.angle ?? 135}deg, ${stops})`];
+    w.style.background = layers.join(', ');
+    w.style.opacity = Strength.opacity(strength, dark);
+    w.classList.toggle('grain', !!sp.gradient.grain);
+    w.style.setProperty('--grain-img', GRAIN);
+    w.style.setProperty('--grain', Strength.grain(strength, dark) / Strength.opacity(strength, dark));
+    // The page's card left clear: the whole window, less a rounded hole.
+    const c = S.hole, r = sidebar() && P('layout.cards') && !S.fullscreen ? 10 : 0;
+    const svg = `url("data:image/svg+xml,${encodeURIComponent(`<svg xmlns='http://www.w3.org/2000/svg' width='${c.w}' height='${c.h}'><rect width='${c.w}' height='${c.h}' rx='${r}'/></svg>`)}")`;
+    w.style.maskImage = `linear-gradient(#000 0 0), ${svg}`;
+    w.style.maskSize = `100% 100%, ${c.w}px ${c.h}px`;
+    w.style.maskPosition = `0 0, ${c.x}px ${c.y}px`;
+    return;
+  }
+  const unit = SPACE_RGB_UNIT[sp.colour];
+  if (!unit) return;
+  const base = getComputedStyle(b).getPropertyValue('--frame').trim();
+  const colour = strength === 'subtle' ? `rgb(${SPACE_RGB[sp.colour]})` : Lab.hex(Strength.tone(strength, Lab.fromRgb(...unit), dark));
+  b.style.setProperty('--frame', `color-mix(in srgb, ${colour} ${Math.round(Strength.opacity(strength, dark) * 100)}%, ${base})`);
 }
 
 function spaceButton(sp, i) {
   const b = el('button', 'sp' + (sp.id === S.space ? ' on' : ''), sp.glyph);
   b.title = sp.name + (i < 9 ? `  (Alt+${i + 1})` : '');
-  const rgb = SPACE_RGB[sp.colour];
-  if (rgb) b.style.setProperty('--tint', `rgb(${rgb})`);
+  const tint = spaceTint(sp);
+  if (tint) b.style.setProperty('--tint', tint);
   b.addEventListener('click', () => post({ t: 'spaceGo', id: sp.id }));
   b.addEventListener('contextmenu', e => { e.preventDefault(); spaceMenu(sp, e.clientX, e.clientY); });
   return b;
 }
 
+/// Every space's tabs side by side over the page, after Search's spread: a
+/// click on a tab goes to it in its space; on a space's name, to the space;
+/// a tab carried onto another space's panel moves there.
+function renderSpread() {
+  let box = $('#spread');
+  const want = !!S.spread && !S.fullscreen;
+  if (!want) { if (box) { box.remove(); ui.spread = false; sendRegions(); } return; }
+  if (!box) {
+    box = el('div'); box.id = 'spread'; document.body.append(box);
+    box.addEventListener('click', e => { if (e.target === box) post({ t: 'spread', on: false }); });
+  }
+  box.style.left = S.card.x + 'px'; box.style.top = S.card.y + 'px';
+  box.style.width = S.card.w + 'px'; box.style.height = S.card.h + 'px';
+  const key = JSON.stringify([S.spread, S.spaces, S.space]);
+  if (box.dataset.key !== key) {
+    box.dataset.key = key;
+    const panels = S.spread.map(row => {
+      const sp = spaceOf(row.space); if (!sp) return null;
+      const p = el('div', 'panel' + (row.space === S.space ? ' here' : ''));
+      const tint = spaceTint(sp); if (tint) p.style.setProperty('--tint', tint);
+      const head = el('button', 'phead');
+      head.append(el('span', 'glyph', (S.icons || []).find(i => i[0] === sp.icon)?.[2] || ''), el('span', null, sp.name));
+      head.onclick = () => { post({ t: 'spaceGo', id: sp.id }); post({ t: 'spread', on: false }); };
+      p.append(head);
+      const list = el('div', 'plist');
+      for (const t of row.tabs) {
+        const r = el('button', 'prow' + (t.id === row.active ? ' on' : '') + (t.pin ? ' pinned' : ''));
+        const ic = el('span', 'picon');
+        if (t.icon) { const im = el('img'); im.src = t.icon; ic.append(im); } else ic.textContent = t.letter || '';
+        r.append(ic, el('span', 'ptitle', t.blank ? 'New Tab' : (t.title || t.url)));
+        r.title = t.url;
+        r.onclick = () => post({ t: 'spreadGo', id: t.id });
+        if (!t.pin && !t.private && !t.blank) {
+          r.draggable = true;
+          r.addEventListener('dragstart', e => { e.dataTransfer.setData('text/x-lull-tab', String(t.id)); e.dataTransfer.effectAllowed = 'move'; });
+        }
+        list.append(r);
+      }
+      if (!row.tabs.length) list.append(el('div', 'pnone', 'No tabs'));
+      p.append(list);
+      p.addEventListener('dragover', e => { if (e.dataTransfer.types.includes('text/x-lull-tab')) { e.preventDefault(); p.classList.add('drop'); } });
+      p.addEventListener('dragleave', () => p.classList.remove('drop'));
+      p.addEventListener('drop', e => {
+        p.classList.remove('drop');
+        const id = Number(e.dataTransfer.getData('text/x-lull-tab'));
+        if (id) { e.preventDefault(); post({ t: 'toSpace', id, space: sp.id }); }
+      });
+      return p;
+    }).filter(Boolean);
+    box.replaceChildren(...panels);
+  }
+  if (!ui.spread) { ui.spread = true; sendRegions(); }
+}
+
 function renderSpaces() {
+  renderSpread();
+  if (openSpaceCard.refresh) openSpaceCard.refresh();
   washFrame();
   const foot = $('.spaces', col);
   if (!sidebar()) { foot.replaceChildren(); renderSpaceDoor(); return; }
   const list = S.spaces || [];
-  const key = JSON.stringify([list, S.space]);
+  const key = JSON.stringify([list, S.space, S.profiles, S.profile]);
   if (foot.dataset.key === key) return;
   foot.dataset.key = key;
-  foot.replaceChildren(...list.map(spaceButton), door(G.plus, 'sp new', () => openSpaceCard(null), 'New Space'));
+  foot.replaceChildren(...(S.profiles ? [profileBadge()] : []), ...list.map(spaceButton), door(G.plus, 'sp new', () => openSpaceCard(null), 'New Space'),
+    door('\uE8A9', 'sp spreaddoor', () => post({ t: 'spread' }), 'Every space side by side'));
   const here = spaceOf(S.space);
   foot.classList.toggle('one', list.length < 2);
   foot.title = '';
   if (here && list.length > 1) foot.dataset.name = here.name;
+}
+
+/// The profile on screen, as a letter in a circle, once there are two: its
+/// menu switches to another (Search's ProfileBadge).
+function profileMenuItems() {
+  return (S.profiles || []).map(p => [(p.id.toUpperCase() === String(S.profile).toUpperCase() ? '✓  ' : '    ') + p.name, () => post({ t: 'profileGo', id: p.id }), p.id.toUpperCase() !== String(S.profile).toUpperCase()]);
+}
+function profileBadge() {
+  const here = (S.profiles || []).find(p => p.id.toUpperCase() === String(S.profile).toUpperCase());
+  const b = el('button', 'sp profilebadge', ((here && here.name) || '?').trim().charAt(0).toUpperCase());
+  b.title = (here ? here.name : '') + ' — switch profile';
+  b.addEventListener('click', () => { const r = b.getBoundingClientRect(); showMenu(r.left, r.top - 8 - 30 * (S.profiles.length), profileMenuItems()); });
+  return b;
 }
 
 /// In the tab bar, one button with the space's icon; its menu lists them.
@@ -1270,6 +1451,7 @@ function renderSpaceDoor() {
     d.addEventListener('click', e => {
       const r = d.getBoundingClientRect();
       showMenu(r.left, r.bottom + 4, [
+        ...(S.profiles ? [...profileMenuItems(), null] : []),
         ...(S.spaces || []).map((sp, i) => [sp.name + (i < 9 ? `   Alt+${i + 1}` : ''), () => post({ t: 'spaceGo', id: sp.id }), sp.id !== S.space]),
         null,
         ['New Space…', () => openSpaceCard(null), true],
@@ -1330,6 +1512,63 @@ function openSpaceCard(sp, deleting) {
         sw.append(b);
       });
       c.append(sw);
+      // A gradient over the colour, and how strongly the chrome wears it
+      // (Search's Colour… picker).
+      let grad = sp.gradient && drawn(sp.gradient).length >= 2 ? JSON.parse(JSON.stringify(sp.gradient)) : null;
+      let strength = sp.strength || 'subtle';
+      const look = el('div', 'sc-looks');
+      const custom = el('div', 'sc-swatches');
+      const extra = el('div', 'sc-gopts');
+      const paint = () => {
+        look.querySelectorAll('button').forEach(b => b.classList.toggle('on', b._g === null ? !grad : !!grad && JSON.stringify(b._g.colours) === JSON.stringify(grad.colours)));
+        custom.querySelectorAll('button').forEach(b => { const k = grad ? grad.colours.indexOf(b._hex) : -1; b.classList.toggle('on', k >= 0); b.textContent = k >= 0 ? String(k + 1) : ''; });
+        extra.hidden = !grad;
+        dir.value = String(grad ? grad.angle ?? 135 : 135); grain.checked = !!(grad && grad.grain);
+        const p = $('#sc-preview', c); if (p) p.style.background = grad ? `linear-gradient(${grad.angle ?? 135}deg, ${drawn(grad).map(Lab.hex).join(', ')})` : (SPACE_RGB[colour] ? `rgb(${SPACE_RGB[colour]})` : 'transparent');
+      };
+      const none = el('button', 'sc-look', 'None'); none._g = null; none.onclick = () => { grad = null; paint(); };
+      look.append(none);
+      for (const [n, g] of PRESETS) {
+        const b = el('button', 'sc-look'); b._g = g; b.title = n;
+        b.style.background = `linear-gradient(135deg, ${g.colours.join(', ')})`;
+        b.onclick = () => { grad = { colours: [...g.colours], angle: grad ? grad.angle : 135, grain: grad ? grad.grain : false }; paint(); };
+        look.append(b);
+      }
+      for (const [n, hex] of SWATCHES) {
+        const b = el('button', 'sc-swatch'); b._hex = hex; b.title = n; b.style.background = hex;
+        b.onclick = () => {
+          const list = grad ? grad.colours.filter(h => h !== hex) : [];
+          if (!grad || list.length === grad.colours.length) list.push(hex);
+          const next = list.slice(-3);
+          grad = next.length >= 2 ? { colours: next, angle: grad ? grad.angle : 135, grain: grad ? grad.grain : false } : (next.length ? { colours: next, angle: 135, grain: false, partial: true } : null);
+          paint();
+        };
+        custom.append(b);
+      }
+      const dir = el('select', 'sc-dir');
+      [[0, 'Up'], [45, 'Up and right'], [90, 'Right'], [135, 'Down and right'], [180, 'Down'], [225, 'Down and left'], [270, 'Left'], [315, 'Up and left']]
+        .forEach(([a, n]) => { const o = el('option', null, n); o.value = String(a); dir.append(o); });
+      dir.onchange = () => { if (grad) grad.angle = Number(dir.value); paint(); };
+      const gl = el('label', 'sc-check'); const grain = el('input'); grain.type = 'checkbox';
+      grain.onchange = () => { if (grad) grad.grain = grain.checked; };
+      gl.append(grain, el('span', null, 'Grain'));
+      extra.append(dir, gl);
+      const strong = el('div', 'sc-strength');
+      for (const st of STRENGTHS) {
+        const b = el('button', 'pill' + (st === strength ? ' on' : ''), st[0].toUpperCase() + st.slice(1));
+        b.onclick = () => { strength = st; strong.querySelectorAll('.on').forEach(x => x.classList.remove('on')); b.classList.add('on'); };
+        strong.append(b);
+      }
+      const prev = el('div'); prev.id = 'sc-preview';
+      const dl = el('div', 'sc-gopts');
+      const dlName = el('span', 'sc-note', sp.downloads ? sp.downloads : 'Downloads go to the usual folder.');
+      const dlPick = el('button', 'pill', 'Choose…'); dlPick.onclick = () => post({ t: 'spaceDownloads', id: sp.id });
+      const dlClear = el('button', 'pill', 'Usual Folder'); dlClear.hidden = !sp.downloads; dlClear.onclick = () => post({ t: 'spaceDownloads', id: sp.id, clear: true });
+      dl.append(dlName, dlPick, dlClear);
+      openSpaceCard.refresh = () => { const now = spaceOf(sp.id); if (!now || c.hidden) return; dlName.textContent = now.downloads || 'Downloads go to the usual folder.'; dlClear.hidden = !now.downloads; };
+      c.append(el('div', 'sc-label', 'Gradient'), look, el('div', 'sc-note', 'Or pick two or three colours:'), custom, extra, el('div', 'sc-label', 'Strength'), strong, prev, el('div', 'sc-label', 'Downloads'), dl);
+      openSpaceCard.extra = () => ({ gradient: grad && !grad.partial ? { colours: grad.colours, angle: grad.angle ?? 135, grain: !!grad.grain } : {}, strength });
+      paint();
     } else {
       const lab = el('label', 'sc-check');
       const box = el('input'); box.type = 'checkbox'; box.checked = true; box.onchange = () => { shares = box.checked; };
@@ -1340,7 +1579,7 @@ function openSpaceCard(sp, deleting) {
     const no = el('button', 'pill', 'Cancel'); no.onclick = close;
     const yes = el('button', 'pill strong', sp ? 'Done' : 'Create');
     const done = () => {
-      if (sp) post({ t: 'spaceEdit', id: sp.id, name: name.value, icon, colour });
+      if (sp) post({ t: 'spaceEdit', id: sp.id, name: name.value, icon, colour, ...openSpaceCard.extra() });
       else post({ t: 'spaceNew', name: name.value, shares });
       close();
     };
@@ -1384,6 +1623,7 @@ function folderRow(f, depth) {
   const r = el('div', 'folder' + (f.collapsed ? ' shut' : '') + (f.feed ? ' live' : ''));
   r.style.paddingLeft = (10 + 14 * depth) + 'px';
   r.append(el('span', 'chev', ''), el('span', 'fglyph', f.feed ? '' : ''), el('span', 'fname', f.name));
+  r.dataset.folder = f.id;
   r.addEventListener('click', () => post({ t: 'folderEdit', id: f.id, collapsed: !f.collapsed }));
   r.addEventListener('contextmenu', e => { e.preventDefault(); folderMenu(f, e.clientX, e.clientY); });
   return r;
@@ -1610,3 +1850,152 @@ function splitMenu(x, y) {
     ['Close Split View', () => post({ t: 'splitEnd' }), true],
   ]);
 }
+
+// Esc puts the spread away.
+addEventListener('keydown', e => { if (e.key === 'Escape' && S && S.spread) post({ t: 'spread', on: false }); });
+
+// A sideways swipe over the column (two fingers on a touchpad): the next or
+// previous space, as Search's swipe between spaces. Sideways only, so a
+// scroll down the tabs never changes space; once per gesture.
+(() => {
+  let sum = 0, spent = false, quiet = null;
+  col.addEventListener('wheel', e => {
+    if (Math.abs(e.deltaX) <= Math.abs(e.deltaY) * 1.5 || e.ctrlKey) return;
+    e.preventDefault();
+    clearTimeout(quiet);
+    quiet = setTimeout(() => { sum = 0; spent = false; col.style.translate = ''; }, 180);
+    if (spent) return;
+    sum += e.deltaX;
+    const list = S.spaces || [];
+    const i = list.findIndex(s => s.id === S.space);
+    const to = list[i + Math.sign(sum)];
+    col.style.translate = to ? `${Math.max(-24, Math.min(24, -sum / 6))}px 0` : '';
+    if (to && Math.abs(sum) > 120) {
+      spent = true; col.style.translate = '';
+      post({ t: 'spaceGo', id: to.id });
+    }
+  }, { passive: false });
+})();
+
+
+// ---------------------------------------------------------------- glances
+// After Search's PinPreview.swift and FolderPeek.swift (MIT, see
+// LICENSE-Search).
+
+/// The unread count a title gives: "(3) …" at its front, or a mailbox's
+/// "Inbox (3) – … – Gmail"; null for none.
+const MAIL_HOSTS = new Set(['mail.google.com', 'outlook.live.com', 'outlook.office.com', 'outlook.office365.com', 'mail.proton.me', 'app.fastmail.com', 'mail.yahoo.com', 'mail.zoho.com', 'app.hey.com']);
+function unreadOf(title, url) {
+  const count = t => { const m = /^\s*\((\d[\d,.\s ]*\+?)\)/.exec(t); if (!m) return null; const n = parseInt(m[1].replace(/[,.\s +]/g, ''), 10); return n > 0 ? (n > 99 ? '99+' : String(n)) : null; };
+  const front = count(title || '');
+  if (front) return front;
+  let host = ''; try { host = new URL(url).hostname.toLowerCase(); } catch { }
+  if (!MAIL_HOSTS.has(host)) return null;
+  const part = (title.split(' - ')[0] || '').split(' – ')[0];
+  const at = part.indexOf('(');
+  return at < 0 ? null : count(part.slice(at));
+}
+
+/// A glance at a tab: resting on a pin (or any tab, if chosen) shows a card
+/// beside the column with its page's picture as it last left the screen,
+/// its title and what is waiting. Drawn only: clicks go through it.
+const glance = { timer: null, id: null, anchor: null };
+function glanceCard() {
+  let c = $('#glance');
+  if (!c) { c = el('div'); c.id = 'glance'; c.hidden = true; document.body.append(c); }
+  return c;
+}
+function hideGlance() { clearTimeout(glance.timer); glance.id = null; glanceCard().hidden = true; }
+function gotPreview(m) {
+  if (m.id !== glance.id || !glance.anchor) return;
+  const t = tabOf(m.id); if (!t) return;
+  const c = glanceCard();
+  c.replaceChildren();
+  if (m.picture) { const im = el('img', 'gpic'); im.src = m.picture; c.append(im); }
+  const text = el('div', 'gtext');
+  text.append(el('div', 'gtitle', t.title || t.url));
+  let host = ''; try { host = new URL(t.url).hostname.replace(/^www\./, ''); } catch { }
+  const unread = t.asleep ? null : unreadOf(t.title, t.url);
+  const line = el('div', 'ghost-host', host + (unread ? ` · ${unread} unread` : ''));
+  text.append(line);
+  c.append(text);
+  const r = glance.anchor.getBoundingClientRect(), side = col.getBoundingClientRect();
+  c.style.left = (sidebar() && P('sidebar.position') !== 'right' ? side.right + 8 : Math.max(8, r.left)) + 'px';
+  c.style.top = Math.max(8, Math.min(innerHeight - 220, sidebar() ? r.top : r.bottom + 6)) + 'px';
+  c.hidden = false;
+}
+function tabOf(id) { return (S.tabs || []).find(t => t.id === id); }
+function wantsGlance(t) {
+  if (!t || !P('pins.preview') || t.blank || ui.renaming != null) return false;
+  if (!t.pin && !P('tabs.preview')) return false;
+  if (t.id === S.active || (S.split && S.split.pages.some(p => p.id === t.id))) return false;
+  return true;
+}
+document.addEventListener('mouseover', e => {
+  const a = e.target.closest && e.target.closest('#col .sq[data-id], #col .tab[data-id], #strip .tab[data-id]');
+  if (!a) { if (glance.id != null && !e.target.closest('#glance')) hideGlance(); return; }
+  const id = +a.dataset.id;
+  if (id === glance.id) return;
+  const t = tabOf(id);
+  if (!wantsGlance(t)) { hideGlance(); return; }
+  const up = !glanceCard().hidden;
+  clearTimeout(glance.timer);
+  glance.anchor = a;
+  // Moving along the tabs while one is up shows the next at once.
+  glance.timer = setTimeout(() => { glance.id = id; post({ t: 'preview', id }); }, up ? 0 : 600);
+});
+document.addEventListener('pointerdown', hideGlance, true);
+addEventListener('blur', hideGlance);
+
+/// A look into a folded folder or group: resting on its heading, its pages
+/// beside the column, the one looked at last first. A click goes to one;
+/// the folder stays folded.
+const peek = { timer: null, key: null, away: null };
+function peekBox() {
+  let p = $('#peek');
+  if (!p) {
+    p = el('div'); p.id = 'peek'; p.hidden = true; document.body.append(p);
+    p.addEventListener('mouseenter', () => clearTimeout(peek.away));
+    p.addEventListener('mouseleave', () => { peek.away = setTimeout(hidePeek, 300); });
+  }
+  return p;
+}
+function hidePeek() { clearTimeout(peek.timer); clearTimeout(peek.away); peek.key = null; const p = peekBox(); if (!p.hidden) { p.hidden = true; sendRegions(); } }
+function showPeek(head, tabs) {
+  const p = peekBox();
+  p.replaceChildren();
+  for (const t of tabs.slice().sort((a, b) => (b.touched || 0) - (a.touched || 0))) {
+    const r = el('button', 'peekrow');
+    const ic = el('span', 'picon');
+    if (t.icon) { const im = el('img'); im.src = t.icon; ic.append(im); } else ic.textContent = (t.pin && t.pin.letter) || t.letter || '';
+    r.append(ic, el('span', 'ptitle', t.title || t.url));
+    r.onclick = () => { post({ t: 'activate', id: t.id }); hidePeek(); };
+    p.append(r);
+  }
+  const r = head.getBoundingClientRect(), side = col.getBoundingClientRect();
+  p.style.left = (side.right + 6) + 'px';
+  p.style.top = Math.max(8, Math.min(innerHeight - 40 - tabs.length * 30, r.top)) + 'px';
+  p.hidden = false;
+  sendRegions();
+}
+document.addEventListener('mouseover', e => {
+  if (!P('pins.peek') || !sidebar()) return;
+  const head = e.target.closest && e.target.closest('#col .folder.shut[data-folder], #col .ghead.shut[data-group]');
+  if (!head) {
+    if (peek.key && !e.target.closest('#peek')) { clearTimeout(peek.timer); clearTimeout(peek.away); peek.away = setTimeout(hidePeek, 300); }
+    return;
+  }
+  clearTimeout(peek.away);
+  const key = head.dataset.folder ? 'f' + head.dataset.folder : 'g' + head.dataset.group;
+  if (key === peek.key) return;
+  clearTimeout(peek.timer);
+  peek.timer = setTimeout(() => {
+    const tabs = head.dataset.folder
+      ? (S.tabs || []).filter(t => t.pin && t.pin.folder === head.dataset.folder)
+      : (S.tabs || []).filter(t => String(t.group) === head.dataset.group);
+    if (!tabs.length) return;
+    peek.key = key;
+    showPeek(head, tabs);
+  }, 500);
+});
+addEventListener('keydown', () => hidePeek(), true);
