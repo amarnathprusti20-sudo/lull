@@ -279,7 +279,7 @@ pub fn forget(list: &str) {
 
 /// Fetch an https address with Windows' own WinHTTP (redirects followed,
 /// gzip undone), up to SIZE_LIMIT bytes.
-fn fetch(url: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn fetch(url: &str) -> Result<Vec<u8>, String> {
     let rest = &url["https://".len()..];
     let (host_port, path) = match rest.find(['/', '?']) {
         Some(i) => (&rest[..i], &rest[i..]),

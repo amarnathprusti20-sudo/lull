@@ -17,6 +17,7 @@ macro_rules! dlog {
 mod address;
 mod app;
 mod clip;
+mod curtain;
 mod engine;
 mod events;
 mod history;
@@ -28,6 +29,11 @@ mod settings;
 mod shield;
 mod shortcuts;
 mod store;
+mod floater;
+mod pins;
+mod spaces;
+mod split;
+mod switcher;
 mod ui_files;
 mod window;
 
@@ -58,7 +64,11 @@ fn main() -> Result<()> {
     window::start(app);
 
     unsafe {
-        if !IsWindowVisible(hwnd).as_bool() {
+        if cfg!(debug_assertions) && std::env::var_os("LULL_QUIET").is_some() {
+            // Test runs: shown without taking the foreground, on another
+            // monitor when there is one, and beneath every other window.
+            window::show_quietly(hwnd);
+        } else if !IsWindowVisible(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
         let mut msg = MSG::default();

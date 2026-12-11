@@ -246,6 +246,11 @@ function render() {
       item('Ctrl+W closes the tab under the address field', 'Otherwise it puts the field away first', toggle('tabs.closeUnderField'), { sub: true }),
     ]),
     group('Blocking', blocking()),
+    group('Pages', [
+      item('Reading mode follows light and dark', 'Its own light and dark in the corner of an article; off, articles are always light', toggle('reader.follows')),
+      item('Float a playing video when you leave its tab', 'It keeps playing in a small window above everything. Double-click it to go back', toggle('float.leave')),
+      item('Move and resize with Hide Elements', 'Drag what is outlined to move it, its right or bottom edge to resize it. A click still hides', toggle('hiding.shapes')),
+    ]),
     group('Opening', [
       item('When Lull opens', 'Your last tabs come back as they were, or a new tab on its own',
         seg([[false, 'Last session'], [true, 'New tab']], !!P['start.fresh'], v => set('start.fresh', v))),

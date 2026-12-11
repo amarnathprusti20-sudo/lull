@@ -134,6 +134,21 @@ pub struct Prefs {
     /// Filter subscriptions: HTTPS addresses of filter lists.
     #[serde(rename = "shield.lists", default)]
     pub shield_lists: Vec<String>,
+    /// Reading mode: light, dark or system (Search's `reader.look`).
+    #[serde(rename = "reader.look", default = "system")]
+    pub reader_look: String,
+    /// Reading mode follows light and dark, with its chooser in the corner;
+    /// off: always light (Search's `reader.follows`, on by default).
+    #[serde(rename = "reader.follows", default = "yes")]
+    pub reader_follows: bool,
+    /// Hide Elements also moves and resizes what is dragged (Search's
+    /// `hiding.shapes`, off unless turned on).
+    #[serde(rename = "hiding.shapes", default)]
+    pub hiding_shapes: bool,
+    /// A video playing when you leave its tab floats in a small window of
+    /// its own (Search's `float.leave`, on by default).
+    #[serde(rename = "float.leave", default = "yes")]
+    pub float_leave: bool,
 }
 
 impl Default for Prefs {
@@ -187,6 +202,9 @@ impl Prefs {
                     }
                     p.shield_lists = lists;
                 }
+                if !matches!(p.reader_look.as_str(), "system" | "light" | "dark") {
+                    return false;
+                }
                 if key == "search.custom" {
                     p.search_custom = crate::address::normalize_template(&p.search_custom);
                 }
@@ -225,6 +243,8 @@ mod tests {
         assert!(!p.address_shown);
         assert_eq!(p.tabs_sleep_minutes, 30);
         assert!(p.shield && p.shield_paused.is_empty());
+        assert_eq!(p.reader_look, "system");
+        assert!(p.reader_follows);
     }
 
     #[test]

@@ -27,6 +27,23 @@ pub enum Command {
     /// 0-based; 8 means the last tab.
     SelectTab(usize),
     Settings,
+    /// Reading mode on or off (Search's Shift+Cmd+R).
+    Reader,
+    /// Switch to an open tab (Search's Cmd+K).
+    SearchTabs,
+    /// Point at things on the page to hide them (Search's Shift+Cmd+H).
+    Hide,
+    /// What is hidden on this site (Search's Shift+Cmd+U).
+    Hidden,
+    /// Ctrl+Z while pointing: the last thing hidden comes back. Never from
+    /// the key table: only while pointing does Ctrl+Z mean this.
+    UndoHide,
+    /// A private tab (Search's Shift+Cmd+N).
+    NewPrivateTab,
+    /// Alt+1 to Alt+9: the Nth space (Search's Ctrl+1–9 on the Mac).
+    Space(usize),
+    /// Ctrl+Alt+N: Split View (Search's Option+Cmd+N).
+    SplitView,
 }
 
 const VK_TAB: u32 = 0x09;
@@ -68,6 +85,13 @@ pub fn command(k: KeyPress) -> Option<Command> {
         v if c && !a && !s && (key('1')..=key('8')).contains(&v) => SelectTab((v - key('1')) as usize),
         v if c && !a && !s && v == key('9') => SelectTab(8),
         VK_OEM_COMMA if c && !a && !s => Settings,
+        v if c && !a && s && v == key('R') => Reader,
+        v if c && !a && !s && v == key('K') => SearchTabs,
+        v if c && !a && s && v == key('H') => Hide,
+        v if c && !a && s && v == key('U') => Hidden,
+        v if c && !a && s && v == key('N') => NewPrivateTab,
+        v if a && !c && !s && (key('1')..=key('9')).contains(&v) => Space((v - key('1')) as usize),
+        v if c && a && !s && v == key('N') => SplitView,
         // Windows extras that don't clash with the above.
         VK_LEFT if a && !c && !s => Back,
         VK_RIGHT if a && !c && !s => Forward,
@@ -98,6 +122,10 @@ mod tests {
         assert_eq!(command(k(VK_TAB, true, true, false)), Some(Command::RecentTab { back: true }));
         assert_eq!(command(k(VK_LEFT, false, false, true)), Some(Command::Back));
         assert_eq!(command(k('S' as u32, true, true, false)), Some(Command::ToggleLayout));
+        assert_eq!(command(k('R' as u32, true, true, false)), Some(Command::Reader));
+        assert_eq!(command(k('K' as u32, true, false, false)), Some(Command::SearchTabs));
+        assert_eq!(command(k('H' as u32, true, true, false)), Some(Command::Hide));
+        assert_eq!(command(k('Z' as u32, true, false, false)), None);
         assert_eq!(command(k('A' as u32, true, false, false)), None);
         assert_eq!(command(k('0' as u32, true, false, false)), None);
     }

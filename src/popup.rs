@@ -28,6 +28,8 @@ pub struct Popup {
     pub request: Option<NewWindowRequest>,
     pub url: String,
     pub title: String,
+    /// Opened from a private tab: its private store, and nothing kept.
+    pub private: Option<u32>,
 }
 
 impl Popup {
@@ -83,6 +85,7 @@ impl Popup {
                 request: Some(request),
                 url,
                 title: String::new(),
+                private: None,
             })
         }
     }

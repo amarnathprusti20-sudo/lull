@@ -42,7 +42,9 @@ moving on.
   HTML/CSS/JS page hosted in its own WebView2 in the same environment, served via
   `SetVirtualHostNameToFolderMapping`. It talks to Rust through `postMessage`.
 - Storage: small JSON files in `%LOCALAPPDATA%\Lull\`
-- Passwords: saved by WebView2, protected by the Windows account
+- Passwords: Lull's own vault in Windows Credential Manager, protected by the
+  Windows account, with Search's save and fill offers (changed in M4 planning:
+  WebView2's own store can't take imported passwords)
 - Ad blocking: Brave's `adblock` crate (adblock-rust)
 - Build tooling: `cargo`, GitHub Actions, installer via WiX or Inno Setup
 
@@ -74,7 +76,7 @@ aidma123's port with the same 6 tabs open.
 ### Tabs and layout
 - Tabs down the side or across the top (toggle, Ctrl+Shift+S)
 - Sidebar fold (collapse to icons)
-- Pinned tabs and folders
+- Pinned tabs and folders, plus tab groups for ordinary tabs (added in M4)
 - Spaces: separate tab sets, switch with Alt+1 to Alt+9, optional separate
   profile (cookies) per space
 - Ctrl+K: fuzzy search open and pinned tabs
@@ -86,7 +88,8 @@ aidma123's port with the same 6 tabs open.
 - No toolbar, no start page, no account
 
 ### Page tools
-- Split view (two tabs side by side, draggable divider)
+- Split view (up to four pages, side by side or stacked, draggable dividers;
+  changed in M4 from two, to match Search)
 - Reading mode using Search's extraction script
 - Floating video (picture in picture)
 - Hide page elements per site (point and click), remembered per site
@@ -107,6 +110,8 @@ aidma123's port with the same 6 tabs open.
 ### Sync
 - No iCloud
 - Folder sync: the user picks a folder (OneDrive, Dropbox, Google Drive).
+  Inside it Lull uses Search's own `Search Sync` folder and file format, so
+  a Mac running Search shares it (the name is on disk only, never in Lull's UI).
   Spaces, pins, bookmarks and settings sync. Use Search's file format where
   possible so a Mac running Search can read the same folder.
 
@@ -147,10 +152,26 @@ commit, tag.
 | 1 | Tabs and UI | Sidebar/top tabs, address field, new/close/switch tabs, session restore with lazy tabs |
 | 2 | RAM | Memory target, sleeping tabs, flags, `lull://memory` page, settings for sleep timer |
 | 3 | Ad blocking | Search's rules on by default, uBO lists optional, per-site pause |
-| 4 | Core Search features | Spaces, pins, folders, Ctrl+K, split view, reader, floating video, element hiding, private tabs |
+| 4 | Core Search features | Spaces (with Search's extras), pins, folders, tab groups, Ctrl+K, split view, reader, floating video (Lull's own window), element hiding, private tabs |
 | 5 | Data | Import from other browsers, folder sync, passwords |
 | 6 | Extensions | Unpacked loading plus the converter and its report, for Chrome and Firefox extensions |
 | 7 | Release | ARM64 build, installer, auto update, GitHub Actions, README, licences |
+
+### Milestone 4 status
+
+Done and checked in a running Lull: reader, Ctrl+K, element hiding,
+private tabs (own in-memory store each, nothing written), Spaces (own
+cookies and sign-ins optional, Alt+1–9, icons, colours and the wash,
+delete erases the space's store at the next start), pins (squares and
+rows, Ctrl+W lets a pin's page go), pin folders and live (feed) folders,
+tab groups, Split View up to four pages (side by side, stacked, lanes;
+draggable dividers), floating video in Lull's own window. Spaces, pins,
+folders, groups and splits use Search's files and formats.
+
+Not done yet, from Search's Spaces extras: gradients and wash strength,
+profiles, link routes, the spread view of every space, swipe between
+spaces, per-space history and downloads folders; pin previews and folder
+peek.
 
 Later: code signing (removes the SmartScreen warning), winget and Scoop
 packages, Linux backend.

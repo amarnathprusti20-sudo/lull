@@ -30,6 +30,15 @@ pub enum AppEvent {
     /// A tab asked before sleeping: the page's answer
     /// `[holds something typed, scrollX, scrollY]` as JSON.
     SleepAsked(ViewId, String),
+    /// Reading mode's script answered for a tab: "read" or "none" (JSON).
+    ReaderAnswered(ViewId, String),
+    /// After hiding something on `host`: whether the page still shows it
+    /// (JSON true/false), and its selector.
+    VeilShown(ViewId, String, String, String),
+    /// The floating video's window asked for something.
+    Float(crate::floater::FloatAct),
+    /// A page left answered whether it has a video to float.
+    FloatAnswer(ViewId, String),
 }
 
 thread_local! {
@@ -38,6 +47,27 @@ thread_local! {
     static POSTED: Cell<bool> = const { Cell::new(false) };
     /// The view under the pointer, so cursor changes apply at once.
     pub static HOVER: Cell<ViewId> = const { Cell::new(u64::MAX) };
+    /// The tab being pointed at to hide things: its Ctrl+Z and Esc are Lull's.
+    static PICKING: Cell<ViewId> = const { Cell::new(u64::MAX) };
+}
+
+pub fn set_picking(id: Option<ViewId>) {
+    PICKING.with(|p| p.set(id.unwrap_or(u64::MAX)));
+}
+
+/// What a key pressed in view `id` means: Lull's shortcuts, and while that
+/// view is being pointed at to hide things, its Ctrl+Z and Esc too.
+pub fn command_for(id: ViewId, key: KeyPress) -> Option<shortcuts::Command> {
+    if PICKING.with(|p| p.get()) == id && !key.alt && !key.shift {
+        const VK_ESCAPE: u32 = 0x1B;
+        if key.ctrl && key.vk == 'Z' as u32 {
+            return Some(shortcuts::Command::UndoHide);
+        }
+        if !key.ctrl && key.vk == VK_ESCAPE {
+            return Some(shortcuts::Command::Hide);
+        }
+    }
+    shortcuts::command(key)
 }
 
 pub fn set_window(hwnd: HWND) {
@@ -99,7 +129,7 @@ impl Sink for Queue {
     }
 
     fn key(&self, id: ViewId, key: KeyPress) -> bool {
-        match shortcuts::command(key) {
+        match command_for(id, key) {
             Some(cmd) => {
                 post(AppEvent::Key(id, cmd));
                 true

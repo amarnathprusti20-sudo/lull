@@ -41,6 +41,7 @@ wv && wv.addEventListener('message', e => {
   else if (m.t === 'suggest') gotSuggest(m);
   else if (m.t === 'closeField') closeField(true);
   else if (m.t === 'rewind') gotRewind(m);
+  else if (m.t === 'notice') notice(m.text);
 });
 
 const active = () => S && S.tabs.find(t => t.id === S.active);
@@ -69,6 +70,11 @@ function render() {
   renderLine();
   renderBlank();
   renderChip();
+  renderLook();
+  renderHint();
+  renderVeils();
+  renderSpaces();
+  renderSplit();
   renderSensor();
   if (ui.field && ui.field.kind === 'float') placeFloat();
   sendRegions();
@@ -205,7 +211,7 @@ function restSpan(rest) {
 }
 
 function fillRow(row, t) {
-  const key = [t.title, t.icon, t.letter, t.blank, P('glyph'), JSON.stringify(t.rest)].join('|');
+  const key = [t.title, t.icon, t.letter, t.blank, t.private, P('glyph'), JSON.stringify(t.rest)].join('|');
   if (row.dataset.key !== key && !row.querySelector('input')) {
     row.dataset.key = key;
     const label = el('span', 'label');
@@ -216,7 +222,9 @@ function fillRow(row, t) {
     x.addEventListener('pointerdown', e => e.stopPropagation());
     x.addEventListener('click', e => { e.stopPropagation(); post({ t: 'close', id: t.id }); });
     slot.append(ring, x);
-    row.replaceChildren(mark(t), label, slot);
+    // A private tab says so: an eye with a line through it.
+    const shy = el('span', 'shy', '\uED1A'); shy.title = 'Private';
+    row.replaceChildren(mark(t), label, ...(t.private ? [shy] : []), slot);
   }
   row.title = t.title;
   const c = row.classList;
@@ -224,6 +232,11 @@ function fillRow(row, t) {
   c.toggle('loading', !!t.loading);
   c.toggle('asleep', !!t.asleep);
   c.toggle('has-rest', !!t.rest);
+  c.toggle('pinned', !!t.pin);
+  const g = t.group && (S.groups || []).find(g => g.id === t.group);
+  c.toggle('grouped', !!g);
+  c.toggle('tucked', !!(g && g.collapsed));
+  row.style.setProperty('--band', g && SPACE_RGB[g.colour] ? `rgb(${SPACE_RGB[g.colour]})` : '');
 }
 
 function makeRow(t, rows) {
@@ -278,10 +291,10 @@ function slideFrom(was) {
   }
 }
 
-function syncRows(container, rows, before) {
+function syncRows(container, rows, before, list) {
   const seen = new Set();
   const order = [];
-  for (const t of S.tabs) {
+  for (const t of list || S.tabs) {
     seen.add(t.id);
     const row = rows.get(t.id) || makeRow(t, rows);
     fillRow(row, t);
@@ -320,7 +333,10 @@ function renderColumn() {
   const was = closingStart(list, ui.rows);
   if (add) { add.remove(); }
   // Keep only tab rows while syncing, then put the New tab row back.
-  syncRows(list, ui.rows, null);
+  list.querySelectorAll('.ghead').forEach(h => h.remove());
+  syncRows(list, ui.rows, null, S.tabs.filter(t => !t.pin));
+  placeGroups(list, ui.rows);
+  renderPins();
   if (add) {
     if (top) list.prepend(add); else list.append(add);
   }
@@ -361,7 +377,9 @@ function renderStrip() {
   }
   const was = closingStart(tabs, ui.pills);
   add.remove();
+  tabs.querySelectorAll('.ghead').forEach(h => h.remove());
   syncRows(tabs, ui.pills, null);
+  placeGroups(tabs, ui.pills);
   tabs.append(add);
   // Fixed 186 wide; give way evenly when crowded; mark only under 104; 36 at least.
   const avail = strip.clientWidth - [...strip.children].filter(c => c !== tabs).reduce((s, c) => s + c.offsetWidth, 0) - 8 * (strip.children.length) - 30;
@@ -421,7 +439,7 @@ function renderBlank() {
     blank.replaceChildren();
     return;
   }
-  box(blank, S.card);
+  box(blank, (S.split && S.split.pages.find(p => p.id === S.active)) || S.card);
   const cards = sidebar() && P('layout.cards');
   const rowAbove = S.card.y > S.hole.y;
   blank.style.borderRadius = cards ? (rowAbove ? '0 0 10px 10px' : '10px') : '0';
@@ -496,6 +514,125 @@ function renderChip() {
   chip.style.transform = 'translateX(-100%)';
 }
 
+// ---- reading mode's light and dark (Search's ReaderLook)
+
+const LOOKS = [
+  ['light', 'Light', '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><circle cx="8" cy="8" r="2.8"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1"/></svg>'],
+  ['dark', 'Dark', '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M13.2 9.6A5.6 5.6 0 0 1 6.4 2.8a5.6 5.6 0 1 0 6.8 6.8z"/></svg>'],
+  ['system', 'As the window is', '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.6" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 2.4a5.6 5.6 0 0 1 0 11.2z" fill="currentColor"/></svg>'],
+];
+
+// While the page in front is its article, a quiet pill in the card's top
+// right corner, in the article's own colours.
+function renderLook() {
+  const box = $('#look');
+  box.hidden = !S.reader || S.fullscreen;
+  if (box.hidden) return;
+  const look = P('reader.look') || 'system';
+  box.className = look === 'system' ? '' : 'as-' + look;
+  box.replaceChildren(...LOOKS.map(([value, title, svg]) => {
+    const b = el('button', value === look ? 'on' : '');
+    b.innerHTML = svg;
+    b.title = title;
+    b.onclick = () => post({ t: 'readerLook', look: value });
+    return b;
+  }));
+  box.style.top = (S.card.y + 14) + 'px';
+  box.style.left = (S.card.x + S.card.w - 14) + 'px';
+}
+
+// ---- hiding things on the page (Search's Curtain and Hidden)
+
+// While pointing: a dark pill that stays up as long as the mode does.
+function renderHint() {
+  const h = $('#hint');
+  h.hidden = !S.picking || S.fullscreen;
+  if (h.hidden) return;
+  h.textContent = 'Click anything to hide it   Alt-click all like it   ↑↓ wider, narrower   Ctrl+Z undo   Esc done';
+  h.style.left = (S.card.x + S.card.w / 2) + 'px';
+  h.style.top = (S.card.y + S.card.h - 20) + 'px';
+}
+
+// Ctrl+Shift+U: what is hidden on this site, each one back with a click,
+// and shown for as long as the pointer rests on its line.
+function renderVeils() {
+  const p = $('#veils');
+  const H = S.hidden;
+  p.hidden = !H || S.fullscreen;
+  if (p.hidden) { ui.veilsAt = null; return; }
+  const key = JSON.stringify(H);
+  if (p._key !== key) {
+    p._key = key;
+    const head = el('div', 'head');
+    head.append(el('span', 'title', H.host), door(G.close, 'x', () => post({ t: 'reviewClose' }), 'Close'));
+    head.addEventListener('mousedown', e => {
+      if (e.target.closest('.door')) return;
+      const r = p.getBoundingClientRect();
+      ui.veilDrag = { dx: e.clientX - r.left, dy: e.clientY - r.top };
+      e.preventDefault();
+    });
+    const body = el('div', 'body');
+    if (!H.veils.length) body.append(el('div', 'nothing', 'Nothing is hidden here.'));
+    else {
+      body.append(el('div', 'cap', 'Hidden on this site — rest on a line to see it'));
+      const card = el('div', 'rows');
+      for (const v of H.veils) {
+        const row = el('div', 'vrow');
+        const words = el('div', 'words');
+        words.append(el('div', 'label', v.label));
+        if (v.note) words.append(el('div', 'note', v.note));
+        const back = el('button', 'quick', 'Restore');
+        back.onclick = () => post({ t: 'veilRestore', selector: v.selector });
+        row.append(words, back);
+        row.addEventListener('mouseenter', () => post({ t: 'veilPeek', selector: v.selector }));
+        card.append(row);
+      }
+      body.append(card);
+    }
+    const foot = el('div', 'foot');
+    const pick = el('button', 'pill filled', 'Hide something…');
+    pick.onclick = () => post({ t: 'hideStart' });
+    foot.append(pick);
+    if (H.veils.length) { const all = el('button', 'pill', 'Restore all'); all.onclick = () => post({ t: 'veilRestoreAll' }); foot.append(all); }
+    p.replaceChildren(head, body, foot);
+    p.onmouseleave = () => post({ t: 'veilUnpeek' });
+  }
+  if (!ui.veilsAt) {
+    const w = 380;
+    ui.veilsAt = { x: H.left ? S.card.x + 14 : S.card.x + S.card.w - w - 14, y: S.card.y + 14 };
+  }
+  p.style.left = ui.veilsAt.x + 'px';
+  p.style.top = ui.veilsAt.y + 'px';
+}
+
+addEventListener('mousemove', e => {
+  if (!ui.veilDrag) return;
+  ui.veilsAt = { x: e.clientX - ui.veilDrag.dx, y: e.clientY - ui.veilDrag.dy };
+  const p = $('#veils');
+  p.style.left = ui.veilsAt.x + 'px'; p.style.top = ui.veilsAt.y + 'px';
+});
+addEventListener('mouseup', () => { if (ui.veilDrag) { ui.veilDrag = null; sendRegions(); } });
+
+// ---- the line at the bottom that says one thing and goes (Search's announcement)
+
+function notice(text) {
+  const n = $('#notice');
+  n.textContent = text;
+  n.hidden = false;
+  n.style.left = (S.card.x + S.card.w / 2) + 'px';
+  n.style.top = (S.card.y + S.card.h - 20) + 'px';
+  n.classList.remove('gone');
+  void n.offsetWidth;
+  n.classList.add('in');
+  clearTimeout(ui.noticeTimer);
+  ui.noticeTimer = setTimeout(() => {
+    n.classList.remove('in');
+    n.classList.add('gone');
+    setTimeout(() => { if (n.classList.contains('gone')) { n.hidden = true; sendRegions(); } }, 220);
+  }, 1700);
+  sendRegions();
+}
+
 // ---- folded column / strip
 
 function renderSensor() {
@@ -564,7 +701,7 @@ function tabDown(e, row) {
         const mid = vertical ? r.top + r.height / 2 : r.left + r.width / 2;
         if (pos < mid) { to = i; break; }
       }
-      post({ t: 'move', id, to });
+      post({ t: 'move', id, to, before: to < others.length ? +others[to].dataset.id : null });
     } else if (wasLive && ev.type === 'pointerup') {
       startTabEdit(row);                            // the live tab: edit its address
     }
@@ -584,12 +721,21 @@ strip.addEventListener('dblclick', e => { if (e.target === strip) post({ t: 'new
 function tabMenu(id, x, y) {
   const t = S.tabs.find(t => t.id === id);
   if (!t) return;
+  if (t.pin) return pinMenu(t, x, y);
   const i = S.tabs.indexOf(t);
   const sideways = !sidebar();
   const page = !t.blank;
   showMenu(x, y, [
     ['Rename…', () => startRename(id), true],
     ['Duplicate', () => post({ t: 'duplicate', id }), page],
+    t.pin ? ['Unpin Tab', () => post({ t: 'unpin', id }), true] : ['Pin Tab', () => post({ t: 'pin', id }), page && !t.private],
+    null,
+    ['Add to New Group…', () => askText('New Group', 'Name', '', name => post({ t: 'groupNew', id, name })), true],
+    ['Add to Group…', () => groupPicker(t, x, y), (S.groups || []).some(g => g.id !== t.group)],
+    ['Remove from Group', () => post({ t: 'groupLeave', id }), !!t.group],
+    null,
+    inSplit(id) ? ['Remove from Split View', () => post({ t: 'splitLeave', id }), true]
+      : ['Open in Split View', () => post({ t: 'splitAdd', id }), id !== S.active && !(S.split && S.split.full)],
     null,
     ['Copy Address', () => post({ t: 'copy', id, kind: 'address' }), page],
     ['Copy as Markdown Link', () => post({ t: 'copy', id, kind: 'markdown' }), page],
@@ -676,6 +822,7 @@ function startRename(id) {
 const PLACEHOLDER = {
   blank: 'Enter a web address',
   float: 'This tab: enter a web address',
+  tabs: 'Switch to an open tab',
 };
 
 /// A field and its suggestion list. kind: blank | float | inline | line
@@ -699,6 +846,7 @@ function makeField(kind, placeholder) {
   f.input.addEventListener('focus', () => { if (f.kind === 'blank' && (!ui.field || ui.field.kind === 'blank')) ui.field = f; });
   f.input.addEventListener('input', e => fieldInput(f, e));
   f.input.addEventListener('keydown', e => fieldKey(f, e));
+  f.input.addEventListener('keyup', e => { if (e.key === 'Control') letGoOfCtrl(f); });
   return f;
 }
 
@@ -709,6 +857,7 @@ function fieldInput(f, e) {
   f.complete = !(e && e.inputType && e.inputType.startsWith('delete'));
   if (f.kind === 'inline' || f.kind === 'line') placePop();
   if (f.kind === 'blank') post({ t: 'draft', id: S.active, has: v.length > 0 });
+  if (f.tabs) { askTabs(f); return; }
   if (!f.typed.trim()) { f.items = []; f.search = false; drawList(f); return; }
   f.seq = ++ui.seq;
   post({ t: 'suggest', text: f.typed, seq: f.seq });
@@ -717,6 +866,14 @@ function fieldInput(f, e) {
 function gotSuggest(m) {
   const f = ui.field;
   if (!f || m.seq !== f.seq) return;
+  if (f.tabs) {
+    f.items = m.tabs || [];
+    f.fallback = m.fallback || null;
+    // The most recent page is already chosen: Ctrl+K then Enter is the whole gesture.
+    f.pick = rowsOf(f).length ? 0 : -1;
+    drawList(f);
+    return;
+  }
   f.items = m.items || [];
   f.search = m.search;
   f.engine = m.engine;
@@ -729,6 +886,11 @@ function gotSuggest(m) {
 }
 
 function rowsOf(f) {
+  if (f.tabs) {
+    const rows = f.items.map(it => ({ tab: it.id, title: it.title, key: it.pretty, icon: it.icon, letter: it.letter }));
+    if (f.fallback) rows.push({ fallback: true, title: f.fallback.title, how: f.fallback.how });
+    return rows;
+  }
   const rows = f.items.map(it => ({ url: it.url, title: it.title || it.key, key: it.key }));
   if (f.search && f.typed.trim()) rows.push({ search: true, title: f.typed.trim() });
   return rows;
@@ -738,8 +900,14 @@ function drawList(f) {
   const rows = rowsOf(f);
   f.list.replaceChildren(...rows.map((r, i) => {
     const item = el('div', 'item' + (i === f.pick ? ' pick' : ''));
-    if (r.search) {
-      item.append(el('span', 'glyph', G.search), el('span', 't', r.title), el('span', 'u', '— Search with ' + f.engine));
+    if (r.search || r.fallback) {
+      item.append(el('span', 'glyph', G.search), el('span', 't', r.title));
+      if (r.search) item.append(el('span', 'u', '— Search with ' + f.engine));
+    } else if (r.tab != null) {
+      const m = el('span', 'mark');
+      if (r.icon) { const img = el('img'); img.src = r.icon; img.alt = ''; m.append(img); }
+      else m.append(el('span', 'letter', r.letter || ''));
+      item.append(m, el('span', 't', r.title), el('span', 'u', r.key));
     } else {
       const m = el('span', 'mark');
       m.append(el('span', 'letter', (r.key || '?').replace(/^www\./, '').charAt(0).toUpperCase()));
@@ -748,11 +916,14 @@ function drawList(f) {
     item.addEventListener('mousedown', e => { e.preventDefault(); f.pick = i; submit(f, e); });
     return item;
   }));
+  // An empty switcher says so, rather than looking as if it were still working.
+  if (f.tabs && !rows.length) f.list.append(el('div', 'note', f.typed.trim() ? 'No open tab matches' : 'No other tabs open'));
   placePop();
   sendRegions();
 }
 
 function submit(f, e) {
+  if (f.tabs) { submitTabs(f); return; }
   const rows = rowsOf(f);
   const picked = f.pick >= 0 ? rows[f.pick] : null;
   const text = picked ? (picked.search ? f.typed : picked.url) : f.input.value;
@@ -766,6 +937,13 @@ function submit(f, e) {
 
 function fieldKey(f, e) {
   const n = rowsOf(f).length;
+  if (f.tabs && e.key !== 'Control' && !e.ctrlKey) f.held = false;
+  if (f.tabs && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+    // Past either end nothing is chosen; from nothing, down is the first, up the last.
+    e.preventDefault();
+    if (n) { f.pick = stepPick(f.pick, n, e.key === 'ArrowDown' ? 1 : -1); drawList(f); }
+    return;
+  }
   if (e.key === 'ArrowDown') { e.preventDefault(); if (n) { f.pick = (f.pick + 1) % n; drawList(f); } }
   else if (e.key === 'ArrowUp') { e.preventDefault(); if (n) { f.pick = f.pick <= 0 ? n - 1 : f.pick - 1; drawList(f); } }
   else if (e.key === 'Enter') { e.preventDefault(); submit(f, e); }
@@ -802,9 +980,10 @@ function openField(mode) {
     }
     return;
   }
+  if (mode === 'tabs' && ui.field && ui.field.tabs) { summonAgain(ui.field); return; }
   const a = active();
   closeField(false, true);
-  const f = makeField('float', PLACEHOLDER.float);
+  const f = makeField('float', mode === 'tabs' ? PLACEHOLDER.tabs : PLACEHOLDER.float);
   const fl = $('#float');
   const center = el('div', 'center');
   center.append(f.root, f.list);
@@ -813,10 +992,66 @@ function openField(mode) {
   fl.querySelector('.cover').addEventListener('mousedown', e => { e.preventDefault(); closeField(true); });
   ui.field = f;
   placeFloat();
+  if (mode === 'tabs') {
+    f.tabs = true;
+    // Raised by Ctrl+K, so Ctrl is down: another K steps, letting go lands.
+    f.held = true;
+    f.input.value = '';
+    f.input.focus();
+    askTabs(f);
+    sendRegions();
+    return;
+  }
   f.input.value = a ? a.edit : '';
   f.input.focus();
   f.input.select();
   sendRegions();
+}
+
+// ---- Ctrl+K: switch to an open tab (Search's summon)
+
+function askTabs(f) {
+  f.seq = ++ui.seq;
+  post({ t: 'suggest', tabs: true, text: f.typed, seq: f.seq });
+}
+
+function stepPick(pick, n, by) {
+  if (pick < 0) return by > 0 ? 0 : n - 1;
+  const next = pick + by;
+  return next < 0 || next >= n ? -1 : next;
+}
+
+/// Ctrl+K again: with Ctrl still held from the press that raised the
+/// switcher, a step down its list; pressed afresh, it is put away.
+function summonAgain(f) {
+  const n = rowsOf(f).length;
+  if (f.held && n) {
+    f.cycling = true;
+    f.pick = stepPick(f.pick, n, 1);
+    drawList(f);
+  } else {
+    closeField(true);
+  }
+}
+
+/// Ctrl let go of: a walk with Ctrl+K lands on whatever it stopped at.
+function letGoOfCtrl(f) {
+  if (!f.tabs) return;
+  f.held = false;
+  if (!f.cycling) return;
+  f.cycling = false;
+  if (f.pick >= 0) submitTabs(f);
+}
+
+function submitTabs(f) {
+  const rows = rowsOf(f);
+  let r = f.pick >= 0 ? rows[f.pick] : null;
+  // Words no open tab answers to go where the last row says.
+  if (!r && f.typed.trim() && f.fallback) r = rows[rows.length - 1];
+  if (!r) return;
+  if (r.tab != null) post({ t: 'switch', id: r.tab });
+  else post({ t: 'go', text: f.typed.trim(), how: r.how, shift: false });
+  closeField(false);
 }
 
 function placeFloat() {
@@ -955,17 +1190,18 @@ function sendRegions() {
     const band = sidebar() ? $('.band', col) : strip;
     const b = rect(band);
     if (b) R.drag.push(b);
-    for (const d of panel.querySelectorAll('.door:not(.cap), .tab:not(.ghost), .line, .add')) {
+    for (const d of panel.querySelectorAll('.door:not(.cap), .tab:not(.ghost), .line, .add, .sp')) {
       const r = rect(d); if (r) R.nodrag.push(r);
     }
     R.min = rect(panel.querySelector('.cap.min'));
     R.max = rect(panel.querySelector('.cap.max'));
     R.close = rect(panel.querySelector('.cap.close'));
-    for (const e of ['#menu', '#chip', '#pop', '#sensor.on']) {
+    for (const e of ['#menu', '#chip', '#look', '#notice', '#veils', '#spacecard', '#pop', '#sensor.on']) {
       const n = $(e); if (n && !n.hidden) { const r = rect(n); if (r) R.capture.push(r); }
     }
     if (ui.slide) { const r = rect(panel); if (r) R.capture.push(r); }
-    R.full = ui.menu || !!(ui.field && ui.field.kind !== 'blank') || ui.renaming != null;
+    for (const d of ui.seams || []) { const r = rect(d); if (r) R.capture.push(r); }
+    R.full = ui.menu || !!(ui.field && ui.field.kind !== 'blank') || ui.renaming != null || !!ui.spaceCard;
   }
   const json = JSON.stringify(R);
   if (json === ui.regions) return;
@@ -977,3 +1213,400 @@ addEventListener('resize', () => { if (S) render(); });
 new ResizeObserver(() => sendRegions()).observe(document.body);
 
 post({ t: 'ready' });
+
+
+// ---- spaces (after Search's Spaces.swift): a button for each at the foot
+// of the column, Alt+1–9, and the wash of the space's colour on the frame.
+
+const SPACE_RGB = [null, '66,133,245', '51,168,115', '245,158,51', '230,84,102', '158,102,230'];
+
+function spaceOf(id) { return (S.spaces || []).find(s => s.id === id); }
+
+function washFrame() {
+  const b = document.body;
+  b.style.removeProperty('--frame');
+  const sp = spaceOf(S.space);
+  const rgb = sp && SPACE_RGB[sp.colour];
+  if (!rgb) return;
+  const base = getComputedStyle(b).getPropertyValue('--frame').trim();
+  const dark = matchMedia('(prefers-color-scheme: dark)').matches;
+  b.style.setProperty('--frame', `color-mix(in srgb, rgb(${rgb}) ${dark ? 11 : 7}%, ${base})`);
+}
+
+function spaceButton(sp, i) {
+  const b = el('button', 'sp' + (sp.id === S.space ? ' on' : ''), sp.glyph);
+  b.title = sp.name + (i < 9 ? `  (Alt+${i + 1})` : '');
+  const rgb = SPACE_RGB[sp.colour];
+  if (rgb) b.style.setProperty('--tint', `rgb(${rgb})`);
+  b.addEventListener('click', () => post({ t: 'spaceGo', id: sp.id }));
+  b.addEventListener('contextmenu', e => { e.preventDefault(); spaceMenu(sp, e.clientX, e.clientY); });
+  return b;
+}
+
+function renderSpaces() {
+  washFrame();
+  const foot = $('.spaces', col);
+  if (!sidebar()) { foot.replaceChildren(); renderSpaceDoor(); return; }
+  const list = S.spaces || [];
+  const key = JSON.stringify([list, S.space]);
+  if (foot.dataset.key === key) return;
+  foot.dataset.key = key;
+  foot.replaceChildren(...list.map(spaceButton), door(G.plus, 'sp new', () => openSpaceCard(null), 'New Space'));
+  const here = spaceOf(S.space);
+  foot.classList.toggle('one', list.length < 2);
+  foot.title = '';
+  if (here && list.length > 1) foot.dataset.name = here.name;
+}
+
+/// In the tab bar, one button with the space's icon; its menu lists them.
+function renderSpaceDoor() {
+  const trail = $('.trail', strip);
+  if (!trail) return;
+  let d = trail.querySelector('.spacedoor');
+  const here = spaceOf(S.space);
+  if (!here) return;
+  if (!d) {
+    d = el('button', 'door spacedoor');
+    d.addEventListener('click', e => {
+      const r = d.getBoundingClientRect();
+      showMenu(r.left, r.bottom + 4, [
+        ...(S.spaces || []).map((sp, i) => [sp.name + (i < 9 ? `   Alt+${i + 1}` : ''), () => post({ t: 'spaceGo', id: sp.id }), sp.id !== S.space]),
+        null,
+        ['New Space…', () => openSpaceCard(null), true],
+        ['Edit This Space…', () => openSpaceCard(spaceOf(S.space)), true],
+      ]);
+    });
+    trail.prepend(d);
+  }
+  d.textContent = here.glyph;
+  d.title = here.name;
+}
+
+function spaceMenu(sp, x, y) {
+  const list = S.spaces || [];
+  const i = list.indexOf(sp);
+  showMenu(x, y, [
+    ['Edit Space…', () => openSpaceCard(sp), true],
+    null,
+    ['Move Left', () => post({ t: 'spaceEdit', id: sp.id, to: i - 1 }), i > 0],
+    ['Move Right', () => post({ t: 'spaceEdit', id: sp.id, to: i + 1 }), i < list.length - 1],
+    null,
+    ['Delete Space…', () => openSpaceCard(sp, true), list.length > 1],
+  ]);
+}
+
+/// The card for a new space or for one's name, icon and colour; and the
+/// question before one is deleted.
+function openSpaceCard(sp, deleting) {
+  const c = $('#spacecard');
+  ui.spaceCard = true;
+  const close = () => { c.hidden = true; ui.spaceCard = false; sendRegions(); };
+  c.replaceChildren();
+  if (deleting) {
+    c.append(el('div', 'sc-title', `Delete “${sp.name}”?`),
+      el('div', 'sc-note', sp.own ? 'Its tabs go, and so do its own cookies and sign-ins.' : 'Its tabs go. Its sign-ins are shared with your other spaces, so they stay.'));
+    const row = el('div', 'sc-row');
+    const no = el('button', 'pill', 'Cancel'); no.onclick = close;
+    const yes = el('button', 'pill strong danger', 'Delete'); yes.onclick = () => { post({ t: 'spaceDelete', id: sp.id }); close(); };
+    row.append(no, yes); c.append(row);
+  } else {
+    let icon = sp ? sp.icon : null, colour = sp ? sp.colour : 0, shares = true;
+    c.append(el('div', 'sc-title', sp ? 'Edit Space' : 'New Space'));
+    const name = el('input', 'sc-name'); name.placeholder = 'Name'; name.value = sp ? sp.name : ''; name.maxLength = 60;
+    c.append(name);
+    if (sp) {
+      const grid = el('div', 'sc-icons');
+      for (const [n, label, g] of S.icons || []) {
+        const b = el('button', 'sc-icon' + (n === icon ? ' on' : ''), g); b.title = label;
+        b.onclick = () => { icon = n; grid.querySelectorAll('.on').forEach(x => x.classList.remove('on')); b.classList.add('on'); };
+        grid.append(b);
+      }
+      c.append(grid);
+      const sw = el('div', 'sc-colours');
+      (S.colours || []).forEach((label, k) => {
+        const b = el('button', 'sc-colour' + (k === colour ? ' on' : '')); b.title = label;
+        b.style.background = SPACE_RGB[k] ? `rgb(${SPACE_RGB[k]})` : 'transparent';
+        b.onclick = () => { colour = k; sw.querySelectorAll('.on').forEach(x => x.classList.remove('on')); b.classList.add('on'); };
+        sw.append(b);
+      });
+      c.append(sw);
+    } else {
+      const lab = el('label', 'sc-check');
+      const box = el('input'); box.type = 'checkbox'; box.checked = true; box.onchange = () => { shares = box.checked; };
+      lab.append(box, el('span', null, 'Signed in with your other spaces'));
+      c.append(lab, el('div', 'sc-note', 'Off: this space starts with no cookies or sign-ins of its own.'));
+    }
+    const row = el('div', 'sc-row');
+    const no = el('button', 'pill', 'Cancel'); no.onclick = close;
+    const yes = el('button', 'pill strong', sp ? 'Done' : 'Create');
+    const done = () => {
+      if (sp) post({ t: 'spaceEdit', id: sp.id, name: name.value, icon, colour });
+      else post({ t: 'spaceNew', name: name.value, shares });
+      close();
+    };
+    yes.onclick = done;
+    name.addEventListener('keydown', e => { if (e.key === 'Enter') done(); if (e.key === 'Escape') close(); });
+    row.append(no, yes); c.append(row);
+    setTimeout(() => name.focus(), 0);
+  }
+  c.hidden = false;
+  sendRegions();
+}
+
+
+// ---- pins (after Search's Pins.swift and PinFolders.swift): squares in a
+// grid at the top of the column, then the pinned rows and their folders.
+
+function pinSquare(t) {
+  const b = el('button', 'sq' + (t.id === S.active ? ' live' : '') + (t.asleep ? ' asleep' : ''));
+  b.dataset.id = t.id;
+  b.title = t.title;
+  if (t.icon && P('glyph') !== 'letters') {
+    const img = el('img'); img.src = t.icon;
+    img.onerror = () => { b.replaceChildren(el('span', 'letter', t.pin.letter)); };
+    b.append(img);
+  } else b.append(el('span', 'letter', t.pin.letter));
+  b.addEventListener('pointerdown', e => { if (e.button === 0) post({ t: 'activate', id: t.id }); });
+  b.addEventListener('contextmenu', e => { e.preventDefault(); pinMenu(t, e.clientX, e.clientY); });
+  return b;
+}
+
+function pinRow(t) {
+  const row = el('div', 'tab pinned');
+  row.dataset.id = t.id;
+  fillRow(row, t);
+  row.addEventListener('pointerdown', e => { if (e.button === 0 && !e.target.closest('.x')) post({ t: 'activate', id: t.id }); });
+  row.addEventListener('contextmenu', e => { e.preventDefault(); pinMenu(t, e.clientX, e.clientY); });
+  return row;
+}
+
+function folderRow(f, depth) {
+  const r = el('div', 'folder' + (f.collapsed ? ' shut' : '') + (f.feed ? ' live' : ''));
+  r.style.paddingLeft = (10 + 14 * depth) + 'px';
+  r.append(el('span', 'chev', ''), el('span', 'fglyph', f.feed ? '' : ''), el('span', 'fname', f.name));
+  r.addEventListener('click', () => post({ t: 'folderEdit', id: f.id, collapsed: !f.collapsed }));
+  r.addEventListener('contextmenu', e => { e.preventDefault(); folderMenu(f, e.clientX, e.clientY); });
+  return r;
+}
+
+function feedRow(item, depth) {
+  const r = el('div', 'post');
+  r.style.paddingLeft = (24 + 14 * depth) + 'px';
+  r.title = item.link;
+  r.append(el('span', 'ptitle', item.title));
+  r.addEventListener('click', () => post({ t: 'go', text: item.link, how: 'newTab', shift: false }));
+  return r;
+}
+
+function renderPins() {
+  const sq = $('.pins', col), rows = $('.pinrows', col);
+  const pinned = S.tabs.filter(t => t.pin);
+  const squares = pinned.filter(t => !t.pin.row);
+  const listed = pinned.filter(t => t.pin.row);
+  const folders = S.folders || [];
+  const key = JSON.stringify([pinned.map(t => [t.id, t.title, t.icon, t.asleep, t.pin, t.id === S.active, t.loading]), folders, P('glyph')]);
+  if (sq.dataset.key === key) return;
+  sq.dataset.key = key;
+  sq.replaceChildren(...squares.map(pinSquare));
+  const out = [];
+  const walk = (parent, depth) => {
+    for (const f of folders.filter(f => (f.parent || null) === parent)) {
+      out.push(folderRow(f, depth));
+      if (f.collapsed) continue;
+      if (f.feed) { for (const it of (f.items || [])) out.push(feedRow(it, depth)); continue; }
+      walk(f.id, depth + 1);
+    }
+    for (const t of listed.filter(t => (t.pin.folder || null) === parent)) {
+      const r = pinRow(t);
+      r.style.marginLeft = (14 * depth) + 'px';
+      out.push(r);
+    }
+  };
+  walk(null, 0);
+  rows.replaceChildren(...out);
+  rows.classList.toggle('some', out.length > 0 || squares.length > 0);
+}
+
+function pinMenu(t, x, y) {
+  const id = t.id, p = t.pin;
+  const i = S.tabs.indexOf(t);
+  const same = d => { const o = S.tabs[i + d]; return o && o.pin && o.pin.row === p.row; };
+  showMenu(x, y, [
+    ['Go to Pinned Page', () => post({ t: 'pinHome', id }), p.away],
+    ['Pin This Page Instead', () => post({ t: 'pinEdit', id, here: true }), p.away && !t.blank],
+    null,
+    [p.row ? 'Show as Square' : 'Show as Row', () => post({ t: 'pinEdit', id, row: !p.row }), true],
+    ['Move to Folder…', () => folderPicker(t, x, y), p.row || (S.folders || []).length > 0],
+    [sidebar() ? 'Move Up' : 'Move Left', () => post({ t: 'pinEdit', id, by: -1 }), same(-1)],
+    [sidebar() ? 'Move Down' : 'Move Right', () => post({ t: 'pinEdit', id, by: 1 }), same(1)],
+    null,
+    ['Copy Address', () => post({ t: 'copy', id, kind: 'address' }), !t.blank],
+    ['Rename…', () => startRename(id), sidebar() && p.row],
+    null,
+    ['Unpin Tab', () => post({ t: 'unpin', id }), true],
+    ['Close Page', () => post({ t: 'close', id }), !t.asleep],
+  ]);
+}
+
+function folderPicker(t, x, y) {
+  const fs = (S.folders || []).filter(f => !f.feed);
+  setTimeout(() => showMenu(x, y, [
+    ['Not in a Folder', () => post({ t: 'pinEdit', id: t.id, folder: null }), !!t.pin.folder],
+    null,
+    ...fs.map(f => [f.name, () => post({ t: 'pinEdit', id: t.id, folder: f.id }), t.pin.folder !== f.id]),
+    null,
+    ['New Folder…', () => askText('New Folder', 'Name', '', name => post({ t: 'folderNew', name })), true],
+  ]), 0);
+}
+
+function folderMenu(f, x, y) {
+  const fs = (S.folders || []).filter(o => o.id !== f.id && !o.feed);
+  showMenu(x, y, [
+    [f.collapsed ? 'Open' : 'Fold', () => post({ t: 'folderEdit', id: f.id, collapsed: !f.collapsed }), true],
+    ['Rename…', () => askText('Rename Folder', 'Name', f.name, name => post({ t: 'folderEdit', id: f.id, name })), true],
+    ['New Folder Inside…', () => askText('New Folder', 'Name', '', name => post({ t: 'folderNew', name, parent: f.id })), !f.feed],
+    ['Move to Top', () => post({ t: 'folderEdit', id: f.id, parent: null }), !!f.parent],
+    ...fs.slice(0, 8).map(o => ['Move into ' + o.name, () => post({ t: 'folderEdit', id: f.id, parent: o.id }), f.parent !== o.id]),
+    f.feed ? ['Refresh Feed', () => post({ t: 'feedsRefresh' }), true] : null,
+    null,
+    ['Delete Folder', () => post({ t: 'folderDelete', id: f.id }), true],
+  ].filter((it, k, a) => it || (k > 0 && a[k - 1])));
+}
+
+/// A small card that asks for one line of text (and for a live folder,
+/// the feed's address).
+function askText(title, placeholder, value, done, second) {
+  const c = $('#spacecard');
+  ui.spaceCard = true;
+  const close = () => { c.hidden = true; ui.spaceCard = false; sendRegions(); };
+  const name = el('input', 'sc-name'); name.placeholder = placeholder; name.value = value; name.maxLength = 200;
+  const extra = second ? el('input', 'sc-name') : null;
+  if (extra) { extra.placeholder = second; }
+  const row = el('div', 'sc-row');
+  const no = el('button', 'pill', 'Cancel'); no.onclick = close;
+  const yes = el('button', 'pill strong', 'Done');
+  const ok = () => { done(name.value, extra && extra.value); close(); };
+  yes.onclick = ok;
+  for (const i of [name, extra].filter(Boolean)) i.addEventListener('keydown', e => { if (e.key === 'Enter') ok(); if (e.key === 'Escape') close(); });
+  row.append(no, yes);
+  c.replaceChildren(el('div', 'sc-title', title), name, ...(extra ? [extra] : []), row);
+  c.hidden = false;
+  sendRegions();
+  setTimeout(() => name.focus(), 0);
+}
+
+// The column's own menu, on its empty part: folders and live folders.
+col.addEventListener('contextmenu', e => {
+  if (e.target.closest('.tab, .sq, .folder, .post, .sp, .door, input')) return;
+  e.preventDefault();
+  showMenu(e.clientX, e.clientY, [
+    ['New Tab', () => post({ t: 'newTab' }), true],
+    ['New Private Tab', () => post({ t: 'newPrivateTab' }), true],
+    null,
+    ['New Folder…', () => askText('New Folder', 'Name', '', name => post({ t: 'folderNew', name })), true],
+    ['New Live Folder…', () => askText('New Live Folder', 'Name', '', (name, feed) => post({ t: 'folderNew', name, feed }), 'Feed address (https://…)'), true],
+  ]);
+});
+
+
+// ---- tab groups (after Search's TabGroups.swift): a quiet name above the
+// tabs it holds; folded, only the name shows.
+
+function groupHead(g, n) {
+  const h = el('div', 'ghead' + (g.collapsed ? ' shut' : ''));
+  h.dataset.group = g.id;
+  const rgb = SPACE_RGB[g.colour];
+  if (rgb) h.style.setProperty('--band', `rgb(${rgb})`);
+  h.append(el('span', 'chev', ''), el('span', 'gname', g.name));
+  if (g.collapsed) h.append(el('span', 'gcount', String(n)));
+  h.title = g.name;
+  h.addEventListener('click', () => post({ t: 'groupEdit', group: g.id, collapsed: !g.collapsed }));
+  h.addEventListener('contextmenu', e => { e.preventDefault(); groupMenu(g, e.clientX, e.clientY); });
+  return h;
+}
+
+function placeGroups(container, rows) {
+  const seen = new Set();
+  for (const t of S.tabs) {
+    if (!t.group || t.pin || seen.has(t.group)) continue;
+    const g = (S.groups || []).find(g => g.id === t.group);
+    const row = rows.get(t.id);
+    if (!g || !row) continue;
+    seen.add(t.group);
+    const n = S.tabs.filter(x => x.group === g.id).length;
+    container.insertBefore(groupHead(g, n), row);
+  }
+}
+
+function groupPicker(t, x, y) {
+  setTimeout(() => showMenu(x, y, (S.groups || []).filter(g => g.id !== t.group).map(g =>
+    [g.name, () => post({ t: 'groupJoin', id: t.id, group: g.id }), true])), 0);
+}
+
+function groupMenu(g, x, y) {
+  showMenu(x, y, [
+    [g.collapsed ? 'Open Group' : 'Fold Group', () => post({ t: 'groupEdit', group: g.id, collapsed: !g.collapsed }), true],
+    ['Rename Group…', () => askText('Rename Group', 'Name', g.name, name => post({ t: 'groupEdit', group: g.id, name })), true],
+    null,
+    ...(S.colours || []).map((label, k) => [(g.colour || 0) === k ? '✓ ' + label : label, () => post({ t: 'groupEdit', group: g.id, colour: k || null }), true]),
+    null,
+    ['Ungroup', () => post({ t: 'groupUngroup', group: g.id }), true],
+    ['Close Group', () => post({ t: 'groupClose', group: g.id }), true],
+  ]);
+}
+
+
+// ---- split view: the dividers between the pages, which drag, and a ring
+// round the page with the keys.
+
+function inSplit(id) { return !!(S.split && S.split.pages.some(p => p.id === id)); }
+
+function renderSplit() {
+  let layer = $('#seams');
+  if (!layer) { layer = el('div'); layer.id = 'seams'; document.body.insertBefore(layer, $('#sensor')); }
+  const sp = S.split;
+  if (!sp || S.fullscreen) { layer.replaceChildren(); ui.seams = []; return; }
+  const key = JSON.stringify([sp, S.active]);
+  if (layer.dataset.key === key) return;
+  layer.dataset.key = key;
+  const out = [];
+  for (const s of sp.seams) {
+    const d = el('div', 'seam' + (s.upright ? ' upright' : ''));
+    // A wider grip than the gap it sits in.
+    const pad = 4;
+    box(d, s.upright ? { x: s.x - pad, y: s.y, w: s.w + 2 * pad, h: s.h } : { x: s.x, y: s.y - pad, w: s.w, h: s.h + 2 * pad });
+    d.addEventListener('pointerdown', e => {
+      e.preventDefault();
+      d.setPointerCapture(e.pointerId);
+      const card = S.card;
+      const move = ev => post({ t: 'splitSeam', lane: s.lane, index: s.index, at: s.upright ? ev.clientX - card.x : ev.clientY - card.y });
+      const up = () => { d.removeEventListener('pointermove', move); d.removeEventListener('pointerup', up); };
+      d.addEventListener('pointermove', move);
+      d.addEventListener('pointerup', up);
+    });
+    d.addEventListener('dblclick', () => post({ t: 'splitEven' }));
+    d.addEventListener('contextmenu', e => { e.preventDefault(); splitMenu(e.clientX, e.clientY); });
+    out.push(d);
+  }
+  for (const p of sp.pages) {
+    const r = el('div', 'pane' + (p.id === S.active ? ' on' : ''));
+    box(r, p);
+    out.push(r);
+  }
+  layer.replaceChildren(...out);
+  ui.seams = out.filter(d => d.classList.contains('seam'));
+}
+
+function splitMenu(x, y) {
+  const sp = S.split;
+  showMenu(x, y, [
+    ['Add Page Beside', () => post({ t: 'splitAdd' }), !sp.full],
+    ['Add Page Below', () => post({ t: 'splitAdd', stacked: true }), !sp.full],
+    null,
+    [sp.axis === 'horizontal' ? 'Stack Pages' : 'Pages Side by Side', () => post({ t: 'splitTurn' }), true],
+    ['Even Out', () => post({ t: 'splitEven' }), true],
+    null,
+    ['Remove This Page', () => post({ t: 'splitLeave', id: S.active }), true],
+    ['Close Split View', () => post({ t: 'splitEnd' }), true],
+  ]);
+}

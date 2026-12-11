@@ -51,6 +51,8 @@ const WM_NCMOUSELEAVE: u32 = 0x02A2;
 const TIMER_SESSION: usize = 1;
 const TIMER_HISTORY: usize = 2;
 pub const TIMER_FOLD: usize = 3;
+/// Every second while a video floats.
+pub const TIMER_FLOAT: usize = 9;
 /// Once a minute: put tabs left alone long enough to sleep.
 const TIMER_SLEEP: usize = 4;
 #[cfg(not(debug_assertions))]
@@ -545,6 +547,11 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                             SetTimer(Some(hwnd), TIMER_FOLD, 8, None);
                         }
                     }
+                    TIMER_FLOAT => {
+                        if with_app(|app| app.float_tick()) == Some(true) {
+                            SetTimer(Some(hwnd), TIMER_FLOAT, 1000, None);
+                        }
+                    }
                     _ => {}
                 }
                 LRESULT(0)
@@ -556,6 +563,10 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             }
             crate::shield::custom::WM_FILTERS => {
                 with_app(|app| app.filters_done());
+                LRESULT(0)
+            }
+            crate::app::WM_FEEDS => {
+                with_app(|app| { app.feeds_done(); app.settle(); });
                 LRESULT(0)
             }
             WM_DRAIN => {
@@ -702,5 +713,37 @@ pub extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
+    }
+}
+
+/// Debug test runs (LULL_QUIET): show the window without activating it,
+/// moved to a monitor other than the primary one if there is one, at the
+/// bottom of the z-order.
+pub fn show_quietly(hwnd: HWND) {
+    use windows::Win32::Foundation::{LPARAM, RECT};
+    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
+    const MONITORINFOF_PRIMARY: u32 = 1;
+    unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> BOOL {
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if unsafe { GetMonitorInfoW(m, &mut mi) }.as_bool() && mi.dwFlags & MONITORINFOF_PRIMARY == 0 {
+            unsafe { *(out.0 as *mut Option<RECT>) = Some(mi.rcWork) };
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut other: Option<RECT> = None;
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut other as *mut _ as isize));
+        let flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        match other {
+            Some(r) => {
+                let (w, h) = ((r.right - r.left) * 3 / 4, (r.bottom - r.top) * 3 / 4);
+                let _ = SetWindowPos(hwnd, Some(HWND_BOTTOM), r.left + 40, r.top + 40, w, h, flags);
+            }
+            None => {
+                let _ = SetWindowPos(hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, flags | SWP_NOMOVE | SWP_NOSIZE);
+            }
+        }
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
 }

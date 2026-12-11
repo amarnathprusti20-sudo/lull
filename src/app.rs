@@ -14,9 +14,14 @@ use windows::Win32::{
     },
 };
 
+use crate::pins::{self, FeedItem, PinDef, PinFolder};
+use crate::session::TabGroup;
+use crate::split::{self, Seam, Split};
+use crate::spaces::{self, Space};
 use crate::{
     address, clip,
-    engine::{Compositor, Engine, Host, Layer, NewWindowRequest, Sink, View, ViewEvent, ViewId, ViewKind},
+    curtain::{self, Curtain, Veil},
+    engine::{Compositor, Engine, Host, Layer, NewWindowRequest, Profile, Sink, View, ViewEvent, ViewId, ViewKind},
     events::{self, AppEvent},
     history::{self, History},
     prefs::Prefs,
@@ -24,7 +29,7 @@ use crate::{
     popup::Popup,
     settings::SettingsWindow,
     shortcuts::Command,
-    store, ui_files,
+    store, switcher, ui_files,
 };
 
 pub const UI_ID: ViewId = 0;
@@ -33,6 +38,18 @@ const FIRST_TAB: ViewId = 100;
 const UI_HOST: &str = "lull.example";
 const ICON_HOST: &str = "lull-icons.example";
 const MOST_CLOSED: usize = 25;
+/// Reading mode's extraction script and sheet, from Search (MIT, see
+/// LICENSE-Search).
+/// Floating video, from Search's Float.swift (see src/page/float).
+const FLOAT_WATCH: &str = include_str!("page/float/float-watch.js");
+const FLOAT_REAL: &str = include_str!("page/float/float-real.js");
+const FLOAT_ON: &str = include_str!("page/float/float-on.js");
+const FLOAT_OFF: &str = include_str!("page/float/float-off.js");
+const FLOAT_GONE: &str = include_str!("page/float/float-gone.js");
+const FLOAT_TOGGLE: &str = include_str!("page/float/float-toggle.js");
+
+const READER_JS: &str = include_str!("page/reader.js");
+const READER_CSS: &str = include_str!("page/reader.css");
 
 /// How long the column takes to fold or come back (and the UI's CSS uses).
 pub const FOLD_MS: f32 = 240.0;
@@ -158,6 +175,19 @@ struct Tab {
     /// Where the page was scrolled when it went to sleep, put back if its
     /// page has to be rebuilt.
     scroll: Option<(f64, f64)>,
+    /// The page has been stripped back to its article (reading mode).
+    reader: bool,
+    /// Reading mode was asked for and its script hasn't answered yet.
+    reading: bool,
+    /// A private tab: the number of its in-memory store, shared with the tabs
+    /// and windows it opens. Nothing of it is written down.
+    private: Option<u32>,
+    /// A private tab's icon, kept in memory as a data: address.
+    icon_inline: String,
+    /// Pinned: what makes it a pin (pins.json).
+    pin: Option<PinDef>,
+    /// The tab group it is in.
+    group: Option<String>,
 }
 
 struct LiveEntry {
@@ -187,6 +217,24 @@ impl Trail {
 }
 
 impl Tab {
+    /// As session.json keeps it.
+    fn saved(&self) -> SavedTab {
+        SavedTab {
+            pin: self.pin.as_ref().map(|p| p.letter.clone()),
+            pin_id: self.pin.as_ref().map(|p| p.id.clone()),
+            home: self.pin.as_ref().map(|p| p.home.clone()),
+            group_id: self.group.clone(),
+            url: self.url.clone(),
+            title: self.title.clone(),
+            name: self.name.clone(),
+            muted: self.muted,
+            touched: self.touched,
+            icon: self.icon.clone(),
+            back: self.trail().back,
+            forward: self.trail().fwd,
+        }
+    }
+
     /// Every page either way: the carried ones, then the view's own.
     fn trail(&self) -> Trail {
         let real = |e: &&LiveEntry| !e.url.is_empty() && e.url != "about:blank";
@@ -258,6 +306,12 @@ impl Tab {
             slept: false,
             asking: false,
             scroll: None,
+            reader: false,
+            reading: false,
+            private: None,
+            icon_inline: String::new(),
+            pin: None,
+            group: None,
         }
     }
 
@@ -268,6 +322,10 @@ impl Tab {
     fn shown_title(&self) -> String {
         if let Some(n) = &self.name {
             return n.clone();
+        }
+        // A pin's title is its own, whatever page it shows.
+        if let Some(p) = self.pin.as_ref().filter(|p| p.titled == Some(true) && !p.title.is_empty()) {
+            return p.name.clone().unwrap_or_else(|| p.title.clone());
         }
         if !self.title.is_empty() {
             return self.title.clone();
@@ -350,12 +408,56 @@ pub struct App {
     rewind: Option<(bool, f64, f64)>,
     pub focus: Target,
     ui_dir: std::path::PathBuf,
+    /// What is hidden on each site (hidden.json).
+    curtain: Curtain,
+    /// The tab being pointed at with Ctrl+Shift+H.
+    picking: Option<ViewId>,
+    /// The list of what is hidden on this site is up (Ctrl+Shift+U).
+    reviewing: bool,
+    /// The last private store handed out.
+    last_private: u32,
+    /// What private tabs took off their page, for that page only.
+    passing: std::collections::BTreeMap<ViewId, Vec<Veil>>,
+    /// Every space (spaces.json), and the one on screen.
+    spaces: Vec<Space>,
+    space: String,
+    /// The rows of the spaces not on screen that have been visited: their
+    /// tabs keep their pages until they sleep as any background tab does.
+    parked: std::collections::HashMap<String, Parked>,
+    /// Every space's pins and pin folders, as pins.json and pin-folders.json
+    /// hold them; the space on screen's pins live in its tabs.
+    pins: std::collections::BTreeMap<String, Vec<PinDef>>,
+    folders: std::collections::BTreeMap<String, Vec<PinFolder>>,
+    /// Minutes the sleep sweep has run (it runs once a minute).
+    sweeps: u64,
+    /// The space on screen's tab groups.
+    groups: Vec<TabGroup>,
+    /// The space on screen's splits.
+    splits: Vec<Split>,
+    /// The floating video's window, and the tab it came from.
+    floater: Option<crate::floater::Floater>,
+}
+
+/// Posted when live folders' feeds have been fetched.
+pub const WM_FEEDS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 8;
+
+/// Feeds fetched off the window's thread: folder id and its posts.
+static FEEDS: std::sync::Mutex<Vec<(String, Vec<(String, String)>)>> = std::sync::Mutex::new(Vec::new());
+
+/// A space's row while another is on screen.
+struct Parked {
+    tabs: Vec<Tab>,
+    active: ViewId,
+    mru: Vec<ViewId>,
+    groups: Vec<TabGroup>,
+    splits: Vec<Split>,
 }
 
 impl App {
     pub fn new(hwnd: HWND) -> windows::core::Result<Self> {
         let prefs = Prefs::load();
         crate::shield::configure(prefs.shield, &prefs.shield_paused);
+        spaces::sweep(&store::file("WebView2"));
         let engine = Engine::new(&store::file("WebView2"))?;
         let comp = Compositor::new(hwnd)?;
         let page_layer = comp.layer()?;
@@ -402,8 +504,23 @@ impl App {
             rewind: None,
             focus: Target::Ui,
             ui_dir,
+            curtain: Curtain::load(),
+            picking: None,
+            reviewing: false,
+            last_private: 0,
+            passing: Default::default(),
+            spaces: Vec::new(),
+            space: spaces::FIRST_ID.to_string(),
+            parked: Default::default(),
+            pins: pins::read_pins(),
+            folders: pins::read_folders(),
+            sweeps: 0,
+            groups: Vec::new(),
+            splits: Vec::new(),
+            floater: None,
         };
         app.restore();
+        app.refresh_feeds();
         dlog!("app: {} tabs, ui dir {:?}", app.tabs.len(), app.ui_dir);
 
         let visual = app.comp.child(&app.ui_layer)?;
@@ -449,12 +566,19 @@ impl App {
         self.tabs.iter().position(|t| t.id == id)
     }
 
+    /// A tab of any space: the one on screen first, then the parked ones.
     fn tab(&self, id: ViewId) -> Option<&Tab> {
-        self.tabs.iter().find(|t| t.id == id)
+        self.tabs
+            .iter()
+            .find(|t| t.id == id)
+            .or_else(|| self.parked.values().flat_map(|p| p.tabs.iter()).find(|t| t.id == id))
     }
 
     fn tab_mut(&mut self, id: ViewId) -> Option<&mut Tab> {
-        self.tabs.iter_mut().find(|t| t.id == id)
+        if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+            return Some(&mut self.tabs[i]);
+        }
+        self.parked.values_mut().flat_map(|p| p.tabs.iter_mut()).find(|t| t.id == id)
     }
 
     fn active_tab(&self) -> Option<&Tab> {
@@ -466,18 +590,48 @@ impl App {
     }
 
     fn restore(&mut self) {
+        self.spaces = spaces::read();
         let session = Session::load().unwrap_or_default();
+        if let Some(s) = session.space.as_deref().filter(|s| self.shown_space(s)) {
+            self.space = s.to_string();
+        }
         self.folded = session.folded;
         // Asked to stay out of the way: the column starts folded.
         if self.prefs.sidebar && self.prefs.sidebar_hides {
             self.folded = true;
         }
+        let id = self.space.clone();
         let fresh = self.prefs.start_fresh;
+        self.load_row(&id, fresh);
+    }
+
+    /// Whether space `id` is one this window shows.
+    fn shown_space(&self, id: &str) -> bool {
+        self.spaces.iter().any(|s| s.id == id && spaces::personal(s))
+    }
+
+    fn current_space(&self) -> Option<&Space> {
+        self.spaces.iter().find(|s| s.id == self.space)
+    }
+
+    /// Space `id`'s row, from its file, into self.tabs.
+    fn load_row(&mut self, space: &str, fresh: bool) {
+        let session = Session::load_space(space).unwrap_or_default();
+        let defs = self.pins.get(space).cloned().unwrap_or_default();
+        self.groups = session.groups.clone().unwrap_or_default();
+        let mut placed: Vec<String> = Vec::new();
+        // The id each saved tab got, by its place in the file (0 for none).
+        let mut loaded: Vec<ViewId> = vec![0; session.tabs.len()];
         for (i, saved) in session.tabs.iter().enumerate() {
             if saved.url.is_empty() || saved.url == "about:blank" {
                 continue;
             }
-            if fresh && saved.name.is_none() {
+            let def = saved
+                .pin_id
+                .as_ref()
+                .and_then(|p| defs.iter().find(|d| d.id.eq_ignore_ascii_case(p)))
+                .filter(|d| !placed.contains(&d.id));
+            if fresh && saved.name.is_none() && def.is_none() && saved.group_id.is_none() {
                 continue;
             }
             let id = self.new_id();
@@ -489,12 +643,50 @@ impl App {
             t.touched = saved.touched;
             t.icon = saved.icon.clone();
             t.carried = Trail { back: saved.back.clone(), fwd: saved.forward.clone() };
+            loaded[i] = id;
+            if let Some(d) = def {
+                placed.push(d.id.clone());
+                t.pin = Some(d.clone());
+            } else {
+                t.group = saved.group_id.clone().filter(|g| session.groups.iter().flatten().any(|x| x.id == *g));
+            }
             self.tabs.push(t);
             if !fresh && i as i64 == session.active {
                 self.active = id;
             }
         }
-        if fresh || session.active < 0 || self.tab(self.active).is_none() {
+        // Pins with no tab in this file: at their pinned page, not loaded.
+        for d in defs.iter().filter(|d| !placed.contains(&d.id)) {
+            let id = self.new_id();
+            let mut t = Tab::new(id, &d.home);
+            t.recorded = d.home.clone();
+            t.title = d.name.clone().unwrap_or_else(|| d.title.clone());
+            t.pin = Some(d.clone());
+            self.tabs.push(t);
+        }
+        // The pins first, in their order: the squares, then the rows.
+        let rank = |t: &Tab| match &t.pin {
+            Some(p) => (if p.row() { 1 } else { 0 }, defs.iter().position(|d| d.id == p.id).unwrap_or(0)),
+            None => (2, 0),
+        };
+        self.tabs.sort_by_key(rank);
+        // Splits: their pages by place among the tabs that were saved, which
+        // are the tabs loaded from the file, in the file's order.
+        self.splits = session
+            .splits
+            .iter()
+            .filter_map(|sp| Split::from_saved(sp, &loaded))
+            .filter(|sp| sp.tabs.iter().all(|t| self.tabs.iter().any(|x| x.id == *t && x.private.is_none())))
+            .collect();
+        {
+            let mut taken: Vec<ViewId> = Vec::new();
+            self.splits.retain(|sp| {
+                let free = sp.tabs.iter().all(|t| !taken.contains(t));
+                taken.extend(&sp.tabs);
+                free
+            });
+        }
+        if fresh || session.active < 0 || self.index(self.active).is_none() {
             // A blank tab in front.
             let id = self.new_id();
             self.tabs.push(Tab::new(id, ""));
@@ -504,6 +696,751 @@ impl App {
         order.sort_by(|a, b| b.touched.cmp(&a.touched));
         self.mru = order.into_iter().map(|t| t.id).collect();
         self.touch(self.active);
+    }
+
+    // ---- floating video (after Search's Float.swift) ----------------------
+
+    /// A page left said whether it had a video to float. Still away from
+    /// it, and nothing floating yet: the page into the little window.
+    fn float_answer(&mut self, id: ViewId, json: &str) {
+        let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
+        if v["floating"].as_bool() != Some(true) {
+            return;
+        }
+        let back = self.shown_pages().contains(&id) || self.floater.is_some() || self.tab(id).and_then(|t| t.view.as_ref()).is_none();
+        if back {
+            // Come back already, or another is floating: the page as it was.
+            if !self.floater.as_ref().map(|f| f.tab == id).unwrap_or(false) {
+                if let Some(view) = self.tab(id).and_then(|t| t.view.as_ref()) {
+                    let _ = view.eval(FLOAT_OFF, |_| {});
+                }
+            }
+            return;
+        }
+        let aspect = v["alone"].as_array().and_then(|a| Some(a.get(2)?.as_f64()? / a.get(3)?.as_f64()?)).unwrap_or(16.0 / 9.0);
+        let Ok(f) = crate::floater::Floater::open(self.hwnd, id, aspect) else { return };
+        let (w, h) = f.size();
+        if let Some(view) = self.tab(id).and_then(|t| t.view.as_ref()) {
+            if view.rehost(f.hwnd, Some(&f.visual)).is_err() {
+                let _ = view.eval(FLOAT_OFF, |_| {});
+                f.close();
+                return;
+            }
+            let _ = view.place_at(0, 0, w, h);
+            let _ = view.set_visible(true);
+            let _ = view.set_memory_low(false);
+        }
+        f.commit();
+        self.floater = Some(f);
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(self.hwnd), crate::window::TIMER_FLOAT, 1000, None);
+        }
+    }
+
+    /// The video back in its tab: the page laid out as it was, the little
+    /// window gone. `hidden`: left out of sight (closed, or its video gone).
+    fn land(&mut self, hidden: bool) {
+        let Some(f) = self.floater.take() else { return };
+        let card = self.card;
+        if let Some(view) = self.tab(f.tab).and_then(|t| t.view.as_ref()) {
+            let _ = view.rehost(self.hwnd, None);
+            let _ = view.eval(FLOAT_OFF, |_| {});
+            let _ = view.place_at(0, 0, card.w, card.h);
+            if hidden {
+                let _ = view.set_visible(false);
+                let _ = view.set_memory_low(true);
+            }
+        }
+        f.close();
+        self.place_pages();
+        self.comp.commit();
+    }
+
+    fn float_act(&mut self, a: crate::floater::FloatAct) {
+        use crate::floater::FloatAct;
+        let Some(tab) = self.floater.as_ref().map(|f| f.tab) else { return };
+        let view = || self.tab(tab).and_then(|t| t.view.as_ref());
+        match a {
+            FloatAct::Return => {
+                self.activate(tab);
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(self.hwnd);
+                }
+            }
+            FloatAct::Toggle => {
+                if let Some(v) = view() {
+                    let _ = v.eval(FLOAT_TOGGLE, |_| {});
+                }
+            }
+            FloatAct::Skip(n) => {
+                if let Some(v) = view() {
+                    let js = format!("(function(){{var v=document.querySelector('[data-office-float]')||document.querySelector('video');if(!v)return false;v.currentTime=Math.max(0,v.currentTime+({n}));return true}})()");
+                    let _ = v.eval(&js, |_| {});
+                }
+            }
+            FloatAct::Close => {
+                if let Some(v) = view() {
+                    let _ = v.eval("(function(){var v=document.querySelector('[data-office-float]')||document.querySelector('video');if(v)v.pause();return true})()", |_| {});
+                }
+                self.land(true);
+            }
+            FloatAct::Resized => {
+                if let Some(f) = &self.floater {
+                    let (w, h) = f.size();
+                    if let Some(v) = view() {
+                        let _ = v.place_at(0, 0, w, h);
+                    }
+                    f.commit();
+                }
+            }
+        }
+    }
+
+    /// Every second while it floats: whether its video has gone.
+    pub fn float_tick(&mut self) -> bool {
+        let Some(tab) = self.floater.as_ref().map(|f| f.tab) else { return false };
+        if let Some(v) = self.tab(tab).and_then(|t| t.view.as_ref()) {
+            let _ = v.eval(FLOAT_GONE, move |json| {
+                if json == "true" {
+                    events::post(AppEvent::Float(crate::floater::FloatAct::Close));
+                }
+            });
+        }
+        true
+    }
+
+    // ---- split view (after Search's Split.swift) --------------------------
+
+    fn split_of(&self, id: ViewId) -> Option<&Split> {
+        self.splits.iter().find(|s| s.contains(id))
+    }
+
+    fn active_split(&self) -> Option<&Split> {
+        self.split_of(self.active)
+    }
+
+    /// The pages on screen: the split's, or the one tab.
+    fn shown_pages(&self) -> Vec<ViewId> {
+        self.active_split().map(|s| s.tabs.clone()).unwrap_or_else(|| vec![self.active])
+    }
+
+    /// The pages' gap, and the least a page may be, in physical pixels.
+    fn gutter(&self) -> f64 {
+        (6.0 * self.scale as f64).round()
+    }
+
+    fn least(&self) -> f64 {
+        (160.0 * self.scale as f64).round()
+    }
+
+    /// Where each page of the split on screen goes, inside the card.
+    fn page_rects(&self) -> Vec<(ViewId, RECT)> {
+        let c = self.card;
+        match self.active_split() {
+            Some(sp) => {
+                let (pages, _) = sp.geometry(c.w as f64, c.h as f64, self.gutter(), self.least());
+                sp.tabs
+                    .iter()
+                    .zip(pages)
+                    .map(|(&id, r)| {
+                        let (x, y) = (r.x.round() as i32, r.y.round() as i32);
+                        (id, RECT { left: x, top: y, right: x + r.w.round() as i32, bottom: y + r.h.round() as i32 })
+                    })
+                    .collect()
+            }
+            None => vec![(self.active, RECT { left: 0, top: 0, right: c.w, bottom: c.h })],
+        }
+    }
+
+    /// Every page on screen where its place is; a page alone fills the card.
+    fn place_pages(&self) {
+        let c = self.card;
+        if self.active_split().is_none() {
+            if let Some(v) = self.active_view() {
+                let _ = v.place_at(0, 0, c.w, c.h);
+            }
+        } else {
+            for (id, r) in self.page_rects() {
+                if let Some(v) = self.tab(id).and_then(|t| t.view.as_ref()) {
+                    let _ = v.place_at(r.left, r.top, r.right - r.left, r.bottom - r.top);
+                }
+            }
+        }
+        self.comp.commit();
+    }
+
+    fn after_split(&mut self) {
+        self.ui_dirty = true;
+        self.session_dirty = true;
+    }
+
+    /// Ctrl+Alt+N: on a page alone, an empty page beside it, with the
+    /// address field; on a split, the split taken apart, every page kept.
+    fn split_key(&mut self) {
+        let a = self.active;
+        if let Some(i) = self.splits.iter().position(|s| s.contains(a)) {
+            let gone = self.splits.remove(i);
+            for t in gone.tabs.into_iter().filter(|t| *t != a) {
+                if let Some(v) = self.tab(t).and_then(|t| t.view.as_ref()) {
+                    let _ = v.set_visible(false);
+                }
+            }
+            self.place_pages();
+            self.after_split();
+            return;
+        }
+        self.split_add(None, false);
+    }
+
+    /// Tab `id` (or a new empty page) beside the page with the keys: a new
+    /// split of the two, or a page more in the split on screen, while it
+    /// has room. Its tabs sit together in the row.
+    fn split_add(&mut self, id: Option<ViewId>, stacked: bool) {
+        let a = self.active;
+        if self.tab(a).map(|t| t.pin.is_some()).unwrap_or(true) {
+            return;
+        }
+        if self.active_split().map(|s| s.full()).unwrap_or(false) {
+            self.notice("Split View holds four pages at most");
+            return;
+        }
+        let other = match id {
+            Some(o) if o != a && self.index(o).is_some() => {
+                if self.tab(o).map(|t| t.pin.is_some()).unwrap_or(true) {
+                    return;
+                }
+                self.leave_split(o);
+                o
+            }
+            Some(_) => return,
+            None => {
+                let at = self.index(a).map(|i| i + 1).unwrap_or(self.tabs.len());
+                let nid = self.new_id();
+                let mut t = Tab::new(nid, "");
+                t.private = self.tab(a).and_then(|t| t.private);
+                t.group = self.tab(a).and_then(|t| t.group.clone());
+                self.tabs.insert(at, t);
+                nid
+            }
+        };
+        match self.splits.iter_mut().find(|s| s.contains(a)) {
+            Some(sp) => sp.insert(other, a, stacked),
+            None => self.splits.push(Split::new(vec![a, other], Some(other))),
+        }
+        // The split's tabs together in the row, where its first one is.
+        if let Some(sp) = self.split_of(a).cloned() {
+            let first = sp.tabs.iter().filter_map(|t| self.index(*t)).min().unwrap_or(0);
+            let mut taken: Vec<Tab> = Vec::new();
+            for t in &sp.tabs {
+                if let Some(i) = self.index(*t) {
+                    taken.push(self.tabs.remove(i));
+                }
+            }
+            let at = first.min(self.tabs.len());
+            for (k, t) in taken.into_iter().enumerate() {
+                self.tabs.insert(at + k, t);
+            }
+        }
+        self.activate(other);
+        self.after_split();
+    }
+
+    /// A page out of its split; a split left with one page is no more.
+    fn leave_split(&mut self, id: ViewId) {
+        let Some(i) = self.splits.iter().position(|s| s.contains(id)) else { return };
+        let keeps = self.splits[i].remove(id);
+        if id != self.active {
+            if let Some(v) = self.tab(id).and_then(|t| t.view.as_ref()) {
+                let _ = v.set_visible(false);
+            }
+        }
+        if !keeps {
+            let gone = self.splits.remove(i);
+            for t in gone.tabs.into_iter().filter(|t| *t != self.active) {
+                if let Some(v) = self.tab(t).and_then(|t| t.view.as_ref()) {
+                    let _ = v.set_visible(false);
+                }
+            }
+        }
+        self.ui_dirty = true;
+        self.session_dirty = true;
+    }
+
+    // ---- tab groups (after Search's TabGroups.swift) ---------------------
+
+    /// Groups with no tab left go.
+    fn drop_empty_groups(&mut self) {
+        let tabs = &self.tabs;
+        self.groups.retain(|g| tabs.iter().any(|t| t.group.as_ref() == Some(&g.id)));
+    }
+
+    /// Put tab `id` at the end of group `gid`'s run, joining it.
+    fn join_group(&mut self, id: ViewId, gid: &str) {
+        let Some(i) = self.index(id) else { return };
+        if self.tabs[i].pin.is_some() {
+            return;
+        }
+        let mut t = self.tabs.remove(i);
+        t.group = Some(gid.to_string());
+        let end = self.tabs.iter().rposition(|x| x.group.as_deref() == Some(gid)).map(|e| e + 1);
+        let at = end.unwrap_or(i.min(self.tabs.len())).max(self.pin_count());
+        self.tabs.insert(at, t);
+    }
+
+    fn group_message(&mut self, kind: &str, v: &Value) {
+        let id = v["id"].as_u64().map(|i| i as ViewId);
+        let gid = v["group"].as_str().map(str::to_string);
+        match kind {
+            // A new group holding the tab (and the others asked for).
+            "groupNew" => {
+                let Some(id) = id else { return };
+                let name = v["name"].as_str().map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Group").chars().take(60).collect();
+                let g = TabGroup { id: spaces::new_id(), name, collapsed: false, colour: None };
+                let gid = g.id.clone();
+                self.groups.push(g);
+                self.join_group(id, &gid);
+            }
+            "groupJoin" => {
+                if let (Some(id), Some(g)) = (id, gid.filter(|g| self.groups.iter().any(|x| x.id == *g))) {
+                    self.join_group(id, &g);
+                }
+            }
+            "groupLeave" => {
+                let Some(id) = id else { return };
+                let Some(i) = self.index(id) else { return };
+                let Some(g) = self.tabs[i].group.take() else { return };
+                // Out of the run: just after its group's last tab.
+                let t = self.tabs.remove(i);
+                let at = self.tabs.iter().rposition(|x| x.group.as_ref() == Some(&g)).map(|e| e + 1).unwrap_or(i);
+                self.tabs.insert(at.min(self.tabs.len()), t);
+            }
+            "groupEdit" => {
+                let Some(g) = gid.and_then(|g| self.groups.iter_mut().find(|x| x.id == g)) else { return };
+                if let Some(name) = v["name"].as_str().map(str::trim).filter(|n| !n.is_empty()) {
+                    g.name = name.chars().take(60).collect();
+                }
+                if let Some(c) = v["collapsed"].as_bool() {
+                    g.collapsed = c;
+                }
+                if v.get("colour").is_some() {
+                    g.colour = v["colour"].as_i64().filter(|c| (1..spaces::COLOUR_NAMES.len() as i64).contains(c));
+                }
+                // Folded with the tab on screen in it: the next tab not in it.
+                let (gid, folded) = (g.id.clone(), g.collapsed);
+                if folded && self.active_tab().and_then(|t| t.group.clone()).as_deref() == Some(&gid) {
+                    if let Some(n) = self.mru.iter().copied().find(|m| self.tabs.iter().any(|t| t.id == *m && t.group.as_deref() != Some(&gid))) {
+                        self.activate(n);
+                    }
+                }
+            }
+            "groupUngroup" => {
+                let Some(g) = gid else { return };
+                for t in &mut self.tabs {
+                    if t.group.as_ref() == Some(&g) {
+                        t.group = None;
+                    }
+                }
+            }
+            "groupClose" => {
+                let Some(g) = gid else { return };
+                let ids: Vec<ViewId> = self.tabs.iter().filter(|t| t.group.as_ref() == Some(&g)).map(|t| t.id).collect();
+                self.close_many(ids);
+            }
+            _ => {}
+        }
+        self.drop_empty_groups();
+        self.ui_dirty = true;
+        self.session_dirty = true;
+    }
+
+    // ---- pins (after Search's Pins.swift and PinFolders.swift) ------------
+
+    /// The space on screen's pins, from its tabs, kept and written.
+    fn save_pins(&mut self) {
+        let defs: Vec<PinDef> = self.tabs.iter().filter_map(|t| t.pin.clone()).collect();
+        self.pins.insert(self.space.clone(), defs);
+        pins::write_pins(&self.pins);
+        self.session_dirty = true;
+        self.ui_dirty = true;
+    }
+
+    fn space_folders(&mut self) -> &mut Vec<PinFolder> {
+        self.folders.entry(self.space.clone()).or_default()
+    }
+
+    fn save_folders(&mut self) {
+        pins::write_folders(&self.folders);
+        self.ui_dirty = true;
+    }
+
+    /// Squares first, then rows; each in the order they were.
+    fn arrange_pins(&mut self) {
+        self.tabs.sort_by_key(|t| match &t.pin {
+            Some(p) if !p.row() => 0,
+            Some(_) => 1,
+            None => 2,
+        });
+    }
+
+    fn pin(&mut self, id: ViewId) {
+        let Some(i) = self.index(id) else { return };
+        let t = &self.tabs[i];
+        if t.pin.is_some() || t.url.is_empty() || t.private.is_some() {
+            return;
+        }
+        let host = address::parts(&t.url).map(|p| p.host.trim_start_matches("www.").to_string()).unwrap_or_default();
+        let letter = host.chars().next().or_else(|| t.title.chars().next()).map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "•".into());
+        let def = PinDef {
+            id: spaces::new_id(),
+            letter,
+            home: t.url.clone(),
+            title: t.title.clone(),
+            name: t.name.clone(),
+            listed: None,
+            folder: None,
+            titled: Some(true),
+            rest: Default::default(),
+        };
+        let mut t = self.tabs.remove(i);
+        t.pin = Some(def);
+        // At the end of the squares.
+        let at = self.tabs.iter().take_while(|t| t.pin.as_ref().map(|p| !p.row()).unwrap_or(false)).count();
+        self.tabs.insert(at, t);
+        self.save_pins();
+    }
+
+    fn unpin(&mut self, id: ViewId) {
+        let Some(i) = self.index(id) else { return };
+        if self.tabs[i].pin.is_none() {
+            return;
+        }
+        let mut t = self.tabs.remove(i);
+        t.pin = None;
+        let at = self.pin_count();
+        self.tabs.insert(at, t);
+        self.save_pins();
+    }
+
+    /// Ctrl+W on a pin: it keeps its place and its address; what the page
+    /// held is let go.
+    fn rest_pin(&mut self, id: ViewId) {
+        if id == self.active {
+            let next = self
+                .mru
+                .iter()
+                .copied()
+                .find(|&m| m != id && self.index(m).is_some())
+                .or_else(|| self.tabs.iter().find(|t| t.id != id).map(|t| t.id));
+            match next {
+                Some(n) => self.activate(n),
+                None => {
+                    let at = self.tabs.len();
+                    let nid = self.new_id();
+                    self.tabs.insert(at, Tab::new(nid, ""));
+                    self.activate(nid);
+                }
+            }
+        }
+        self.unload(id);
+        self.ui_dirty = true;
+        self.session_dirty = true;
+    }
+
+    /// Back to the page it was pinned at.
+    fn pin_home(&mut self, id: ViewId) {
+        let Some(home) = self.tab(id).and_then(|t| t.pin.as_ref()).map(|p| p.home.clone()) else { return };
+        self.activate(id);
+        self.navigate(id, home);
+    }
+
+    /// Edits to a pin from its menu: square or row, the folder it is in,
+    /// its pinned page set to where it is now, a place earlier or later.
+    fn pin_edit(&mut self, id: ViewId, v: &Value) {
+        let Some(i) = self.index(id) else { return };
+        let url = self.tabs[i].url.clone();
+        let title = self.tabs[i].title.clone();
+        let folders: Vec<String> = self.space_folders().iter().filter(|f| f.feed.is_none()).map(|f| f.id.clone()).collect();
+        let Some(p) = self.tabs[i].pin.as_mut() else { return };
+        if let Some(row) = v["row"].as_bool() {
+            p.listed = row.then_some(true);
+            if !row {
+                p.folder = None;
+            }
+        }
+        if v.get("folder").is_some() {
+            p.folder = v["folder"].as_str().filter(|f| folders.iter().any(|x| x == f)).map(str::to_string);
+            if p.folder.is_some() {
+                p.listed = Some(true);
+            }
+        }
+        if v["here"].as_bool() == Some(true) && !url.is_empty() {
+            p.home = url;
+            p.title = title;
+        }
+        if let Some(by) = v["by"].as_i64() {
+            let row = p.row();
+            let j = i as i64 + by;
+            if j >= 0 && (j as usize) < self.tabs.len() && self.tabs[j as usize].pin.as_ref().map(|q| q.row() == row).unwrap_or(false) {
+                self.tabs.swap(i, j as usize);
+            }
+        }
+        self.arrange_pins();
+        self.save_pins();
+    }
+
+    fn folder_new(&mut self, name: &str, parent: Option<String>, feed: Option<String>) {
+        let parent = parent.filter(|p| {
+            let list = self.folders.get(&self.space).cloned().unwrap_or_default();
+            list.iter().any(|f| f.id == *p && f.feed.is_none()) && pins::depth(&list, p) < pins::MAX_DEPTH
+        });
+        let feed = feed.map(|f| f.trim().to_string()).filter(|f| f.starts_with("https://"));
+        let id = spaces::new_id();
+        let name = if name.trim().is_empty() { if feed.is_some() { "Live Folder" } else { "Folder" } } else { name.trim() };
+        self.space_folders().push(PinFolder { id: id.clone(), name: name.chars().take(60).collect(), parent, collapsed: false, feed: feed.clone(), items: feed.as_ref().map(|_| Vec::new()) });
+        self.save_folders();
+        if feed.is_some() {
+            self.refresh_feeds();
+        }
+    }
+
+    fn folder_edit(&mut self, id: &str, v: &Value) {
+        let Some(f) = self.space_folders().iter_mut().find(|f| f.id == id) else { return };
+        if let Some(name) = v["name"].as_str().map(str::trim).filter(|n| !n.is_empty()) {
+            f.name = name.chars().take(60).collect();
+        }
+        if let Some(c) = v["collapsed"].as_bool() {
+            f.collapsed = c;
+        }
+        if v.get("parent").is_some() {
+            let to = v["parent"].as_str().map(str::to_string);
+            let list = self.folders.get(&self.space).cloned().unwrap_or_default();
+            // Never into itself or a folder inside it, never too deep.
+            let below = pins::within(&list, id);
+            let room = |p: &String| pins::depth(&list, p) + subtree_height(&list, id) <= pins::MAX_DEPTH;
+            if to.as_ref().map(|p| !below.contains(p) && list.iter().any(|f| f.id == *p && f.feed.is_none()) && room(p)).unwrap_or(true) {
+                if let Some(f) = self.space_folders().iter_mut().find(|f| f.id == id) {
+                    f.parent = to;
+                }
+            }
+        }
+        self.save_folders();
+    }
+
+    /// A folder gone: what it held moves up to where it was.
+    fn folder_delete(&mut self, id: &str) {
+        let list = self.space_folders();
+        let Some(gone) = list.iter().position(|f| f.id == id).map(|i| list.remove(i)) else { return };
+        for f in list.iter_mut().filter(|f| f.parent.as_deref() == Some(id)) {
+            f.parent = gone.parent.clone();
+        }
+        for t in &mut self.tabs {
+            if let Some(p) = t.pin.as_mut().filter(|p| p.folder.as_deref() == Some(id)) {
+                p.folder = gone.parent.clone();
+            }
+        }
+        self.save_folders();
+        self.save_pins();
+    }
+
+    /// Fetch every live folder's feed, off the window's thread.
+    pub fn refresh_feeds(&self) {
+        let feeds: Vec<(String, String)> = self
+            .folders
+            .values()
+            .flatten()
+            .filter_map(|f| f.feed.clone().map(|u| (f.id.clone(), u)))
+            .collect();
+        if feeds.is_empty() {
+            return;
+        }
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            for (id, url) in feeds {
+                let Ok(bytes) = crate::shield::custom::fetch(&url) else { continue };
+                let posts = pins::parse_feed(&String::from_utf8_lossy(&bytes));
+                if !posts.is_empty() {
+                    FEEDS.lock().unwrap().push((id, posts));
+                }
+            }
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(HWND(hwnd as *mut _)),
+                    WM_FEEDS,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    pub fn feeds_done(&mut self) {
+        let got: Vec<_> = std::mem::take(&mut *FEEDS.lock().unwrap());
+        if got.is_empty() {
+            return;
+        }
+        for (id, posts) in got {
+            for f in self.folders.values_mut().flatten().filter(|f| f.id == id) {
+                let old = f.items.take().unwrap_or_default();
+                f.items = Some(
+                    posts
+                        .iter()
+                        .map(|(title, link)| FeedItem {
+                            // A post keeps its id across fetches.
+                            id: old.iter().find(|o| o.link == *link).map(|o| o.id.clone()).unwrap_or_else(spaces::new_id),
+                            title: title.clone(),
+                            link: link.clone(),
+                        })
+                        .collect(),
+                );
+            }
+        }
+        self.save_folders();
+    }
+
+    // ---- spaces (after Search's Spaces.swift) -----------------------------
+
+    /// The WebView2 profile of the space on screen, if it keeps its own
+    /// cookies and sign-ins.
+    fn space_profile(&self) -> Option<Profile> {
+        self.current_space().and_then(|s| s.profile_name()).map(|name| Profile { name, private: false })
+    }
+
+    /// Alt+1–9 and the dots at the foot of the column: the space's row in
+    /// place of this one. The row left keeps its pages, out of sight, and
+    /// sleeps as any background tab does.
+    fn switch_space(&mut self, id: &String) {
+        if *id == self.space || !self.shown_space(id) {
+            return;
+        }
+        if self.picking.is_some() {
+            self.stop_hiding();
+        }
+        self.close_field_if_open();
+        if let Some(v) = self.active_view() {
+            let _ = v.set_visible(false);
+            let _ = v.set_memory_low(true);
+        }
+        let now = Instant::now();
+        for t in &mut self.tabs {
+            if t.id == self.active {
+                t.left = now;
+            }
+        }
+        self.save_session();
+        let row = Parked {
+            tabs: std::mem::take(&mut self.tabs),
+            active: self.active,
+            mru: std::mem::take(&mut self.mru),
+            groups: std::mem::take(&mut self.groups),
+            splits: std::mem::take(&mut self.splits),
+        };
+        let left = std::mem::replace(&mut self.space, id.clone());
+        self.parked.insert(left, row);
+        if let Some(p) = self.parked.remove(id) {
+            self.tabs = p.tabs;
+            self.mru = p.mru;
+            self.groups = p.groups;
+            self.splits = p.splits;
+            self.active = p.active;
+            if self.tabs.is_empty() {
+                let nid = self.new_id();
+                self.tabs.push(Tab::new(nid, ""));
+                self.active = nid;
+            }
+            if self.index(self.active).is_none() {
+                self.active = self.tabs[0].id;
+            }
+            self.touch(self.active);
+        } else {
+            // Its first visit since Lull started: its row from its file,
+            // without the start-afresh setting (that is for the start).
+            let id = id.clone();
+            self.load_row(&id, false);
+        }
+        self.layout();
+        let a = self.active;
+        self.activate(a);
+        self.session_dirty = true;
+        self.ui_dirty = true;
+    }
+
+    fn close_field_if_open(&mut self) {
+        self.field_open = false;
+    }
+
+    fn add_space(&mut self, name: String, shares: bool) {
+        let icon = spaces::free_icon(&self.spaces);
+        let made = Space {
+            id: spaces::new_id(),
+            name,
+            colour: 0,
+            icon: Some(icon),
+            shares_sign_ins: Some(shares),
+            rest: Default::default(),
+        };
+        let id = made.id.clone();
+        self.spaces.push(made);
+        spaces::write(&self.spaces);
+        self.switch_space(&id);
+    }
+
+    /// Rename, a new icon or colour, or a new place among the dots.
+    fn edit_space(&mut self, id: &str, v: &Value) {
+        let Some(i) = self.spaces.iter().position(|s| s.id == id) else { return };
+        if let Some(name) = v["name"].as_str().map(str::trim).filter(|n| !n.is_empty()) {
+            self.spaces[i].name = name.chars().take(60).collect();
+        }
+        if let Some(icon) = v["icon"].as_str().filter(|i| spaces::ICONS.iter().any(|(n, ..)| n == i)) {
+            self.spaces[i].icon = Some(icon.to_string());
+        }
+        if let Some(c) = v["colour"].as_i64().filter(|c| (0..spaces::COLOUR_NAMES.len() as i64).contains(c)) {
+            self.spaces[i].colour = c;
+        }
+        if let Some(to) = v["to"].as_u64() {
+            let s = self.spaces.remove(i);
+            let to = (to as usize).min(self.spaces.len());
+            self.spaces.insert(to, s);
+        }
+        spaces::write(&self.spaces);
+        self.ui_dirty = true;
+    }
+
+    /// A space, its tabs, and its own cookies and sign-ins, gone. The
+    /// window keeps at least one. The first space's file is emptied rather
+    /// than removed: it is the session there was before spaces.
+    fn delete_space(&mut self, id: &String) {
+        let shown = self.spaces.iter().filter(|s| spaces::personal(s)).count();
+        let Some(space) = self.spaces.iter().find(|s| s.id == *id).cloned() else { return };
+        if shown <= 1 {
+            return;
+        }
+        if self.space == *id {
+            let next = self.spaces.iter().find(|s| s.id != *id && spaces::personal(s)).map(|s| s.id.clone());
+            if let Some(next) = next {
+                self.switch_space(&next);
+            }
+        }
+        if let Some(p) = self.parked.remove(id) {
+            drop(p);
+        }
+        self.spaces.retain(|s| s.id != *id);
+        spaces::write(&self.spaces);
+        if self.pins.remove(id).is_some() {
+            pins::write_pins(&self.pins);
+        }
+        if self.folders.remove(id).is_some() {
+            pins::write_folders(&self.folders);
+        }
+        if space.is_first() {
+            Session::default().save_space(id);
+        } else {
+            Session::erase_space(id);
+        }
+        if let Some(profile) = space.profile_name() {
+            spaces::erase_later(&profile);
+        }
+        self.session_dirty = true;
+        self.ui_dirty = true;
     }
 
     fn touch(&mut self, id: ViewId) {
@@ -522,8 +1459,11 @@ impl App {
             return;
         }
         t.creating = true;
+        let private = t.private;
+        let profile = private_profile(private).or_else(|| self.space_profile());
         let made = self.comp.child(&self.page_layer).and_then(|visual| {
-            self.engine.create_view(
+            self.engine.create_view_in(
+                profile.as_ref(),
                 self.hwnd,
                 id,
                 ViewKind::Page,
@@ -546,6 +1486,11 @@ impl App {
         if t.id == self.active {
             return Some("on screen");
         }
+        // Its store lives only as long as its pages: asleep, it would wake
+        // signed out of everything.
+        if t.private.is_some() {
+            return Some("private");
+        }
         if t.view.is_none() || t.creating {
             return Some("no page");
         }
@@ -565,6 +1510,11 @@ impl App {
     /// Once a minute: ask each tab left alone long enough whether it holds
     /// anything typed, then put it to sleep (see sleep_answer).
     pub fn sleep_sweep(&mut self) {
+        // Live folders: their feeds again every hour.
+        self.sweeps += 1;
+        if self.sweeps % 60 == 0 {
+            self.refresh_feeds();
+        }
         let minutes = self.prefs.tabs_sleep_minutes;
         if minutes == 0 {
             return;
@@ -573,6 +1523,7 @@ impl App {
         let due: Vec<ViewId> = self
             .tabs
             .iter()
+            .chain(self.parked.values().flat_map(|p| p.tabs.iter()))
             .filter(|t| !t.asking && t.left.elapsed() >= wait && self.awake_because(t).is_none())
             .map(|t| t.id)
             .collect();
@@ -628,6 +1579,8 @@ impl App {
         t.live_at = 0;
         t.slept = false;
         t.asking = false;
+        t.reader = false;
+        t.reading = false;
         t.view = None;
         t.loading = false;
         t.audible = false;
@@ -638,10 +1591,26 @@ impl App {
         if self.tab(id).is_none() {
             return;
         }
+        if self.floater.as_ref().map(|f| f.tab == id).unwrap_or(false) {
+            self.land(false);
+        }
+        let was_shown = self.shown_pages();
         if id != self.active {
-            if let Some(v) = self.active_view() {
-                let _ = v.set_visible(false);
-                let _ = v.set_memory_low(true);
+            if self.picking.is_some() {
+                self.stop_hiding();
+            }
+            let still = self.split_of(id).map(|s| s.tabs.clone()).unwrap_or_else(|| vec![id]);
+            for gone in was_shown.iter().filter(|g| !still.contains(g)) {
+                if let Some(v) = self.tab(*gone).and_then(|t| t.view.as_ref()) {
+                    // A video you were watching does not stop because you
+                    // went to look something up: it may float.
+                    if self.prefs.float_leave && self.floater.is_none() {
+                        let g = *gone;
+                        let _ = v.eval(&format!("{FLOAT_REAL}\n{FLOAT_ON}"), move |json| events::post(AppEvent::FloatAnswer(g, json)));
+                    }
+                    let _ = v.set_visible(false);
+                    let _ = v.set_memory_low(true);
+                }
             }
             let old = self.active;
             if let Some(t) = self.tab_mut(old) {
@@ -661,6 +1630,27 @@ impl App {
             let _ = v.set_visible(true);
             let _ = v.set_memory_low(false);
         }
+        // The split's other pages, on screen beside it.
+        if let Some(i) = self.splits.iter().position(|s| s.contains(id)) {
+            self.splits[i].focused = Some(id);
+            for other in self.splits[i].tabs.clone() {
+                if other == id {
+                    continue;
+                }
+                let (has_url, has_view) = self.tab(other).map(|t| (!t.url.is_empty(), t.view.is_some())).unwrap_or((false, false));
+                if has_url && !has_view {
+                    self.ensure_view(other);
+                }
+                if let Some(v) = self.tab(other).and_then(|t| t.view.as_ref()) {
+                    let _ = v.set_visible(true);
+                    let _ = v.set_memory_low(false);
+                }
+                if let Some(t) = self.tab_mut(other) {
+                    t.slept = false;
+                }
+            }
+        }
+        self.place_pages();
         if let Some(t) = self.tab_mut(id) {
             t.slept = false;
             // A page still there is where it was scrolled; the place is kept
@@ -683,6 +1673,15 @@ impl App {
     /// links) unless tabs.newPlace says top or end. Ctrl+T: the end, or after
     /// the current tab with tabs.newAfterCurrent.
     fn insert_at(&self, opener: Option<ViewId>) -> usize {
+        self.insert_at_any(opener).max(self.pin_count())
+    }
+
+    /// How many tabs at the head of the row are pins.
+    fn pin_count(&self) -> usize {
+        self.tabs.iter().take_while(|t| t.pin.is_some()).count()
+    }
+
+    fn insert_at_any(&self, opener: Option<ViewId>) -> usize {
         let place = self.prefs.tabs_new_place.as_str();
         if place == "top" {
             return 0;
@@ -703,8 +1702,13 @@ impl App {
     }
 
     fn new_tab(&mut self) {
+        // From a private tab, Ctrl+T is private too.
+        if self.active_tab().map(|t| t.private.is_some()).unwrap_or(false) {
+            self.new_private_tab();
+            return;
+        }
         if !self.prefs.tabs_new_every_time {
-            if let Some(id) = self.tabs.iter().find(|t| t.blank() && !t.draft).map(|t| t.id) {
+            if let Some(id) = self.tabs.iter().find(|t| t.blank() && !t.draft && t.private.is_none()).map(|t| t.id) {
                 self.activate(id);
                 self.open_field("blank");
                 return;
@@ -716,11 +1720,34 @@ impl App {
         self.activate(id);
     }
 
+    /// Ctrl+Shift+N: a tab with a cookie jar of its own, in memory only,
+    /// that leaves nothing behind. Only one empty one at a time.
+    fn new_private_tab(&mut self) {
+        if let Some(id) = self.tabs.iter().find(|t| t.blank() && t.private.is_some()).map(|t| t.id) {
+            self.activate(id);
+            self.open_field("blank");
+            return;
+        }
+        self.last_private += 1;
+        let at = self.insert_at(None);
+        let id = self.new_id();
+        let mut t = Tab::new(id, "");
+        t.private = Some(self.last_private);
+        self.tabs.insert(at, t);
+        self.activate(id);
+    }
+
     fn add_tab(&mut self, url: &str, opener: Option<ViewId>, front: bool) -> ViewId {
         let at = self.insert_at(opener);
         let id = self.new_id();
         let mut t = Tab::new(id, url);
         t.opener = opener;
+        // What a private tab opens shares its store.
+        t.private = opener.and_then(|o| self.tab(o)).and_then(|o| o.private);
+        // Opened next to its opener, inside the opener's group.
+        if self.prefs.tabs_new_place == "next" {
+            t.group = opener.and_then(|o| self.tab(o)).and_then(|o| o.group.clone());
+        }
         self.tabs.insert(at, t);
         self.ensure_view(id);
         if front {
@@ -776,6 +1803,10 @@ impl App {
 
     fn close(&mut self, id: ViewId) {
         let Some(idx) = self.index(id) else { return };
+        if self.tabs[idx].pin.is_some() {
+            self.rest_pin(id);
+            return;
+        }
         let was_page = !self.tabs[idx].url.is_empty();
         if self.tabs.len() == 1 {
             let quit = if was_page { self.prefs.tabs_close_window_with_page } else { !self.prefs.tabs_keep_window };
@@ -789,9 +1820,16 @@ impl App {
                 return;
             }
         }
+        self.leave_split(id);
+        if self.floater.as_ref().map(|f| f.tab == id).unwrap_or(false) {
+            if let Some(f) = self.floater.take() {
+                f.close();
+            }
+        }
         let tab = self.tabs.remove(idx);
         self.mru.retain(|&x| x != id);
-        if was_page {
+        self.passing.remove(&id);
+        if was_page && tab.private.is_none() {
             self.closed.push(Closed {
                 index: idx,
                 url: tab.url.clone(),
@@ -853,10 +1891,11 @@ impl App {
         if t.url.is_empty() {
             return;
         }
-        let (url, title, icon, trail) = (t.url.clone(), t.title.clone(), t.icon.clone(), t.trail());
+        let (url, title, icon, trail, private) = (t.url.clone(), t.title.clone(), t.icon.clone(), t.trail(), t.private);
         let at = self.index(id).unwrap() + 1;
         let nid = self.new_id();
         let mut n = Tab::new(nid, &url);
+        n.private = private;
         n.recorded = url.clone();
         n.title = title;
         n.icon = icon;
@@ -892,10 +1931,30 @@ impl App {
         self.activate(id);
     }
 
-    fn move_tab(&mut self, id: ViewId, to: usize) {
+    /// A tab carried by hand and let go before tab `before` (at the end
+    /// without one): never among the pins, and in a group when it lands
+    /// inside one, out of its own when it lands outside it.
+    fn move_before(&mut self, id: ViewId, before: Option<ViewId>) {
         let Some(i) = self.index(id) else { return };
+        if self.tabs[i].pin.is_some() {
+            return;
+        }
         let t = self.tabs.remove(i);
-        self.tabs.insert(to.min(self.tabs.len()), t);
+        let to = before.and_then(|b| self.index(b)).unwrap_or(self.tabs.len()).max(self.pin_count());
+        self.tabs.insert(to, t);
+        let prev = to.checked_sub(1).and_then(|p| self.tabs.get(p)).and_then(|t| t.group.clone());
+        let next = self.tabs.get(to + 1).and_then(|t| t.group.clone());
+        let own = self.tabs[to].group.clone();
+        self.tabs[to].group = if prev.is_some() && prev == next {
+            prev
+        } else if own.is_some() && (own == prev || own == next) {
+            own
+        } else {
+            // Next to a group's run but not inside it: on its edge, its own
+            // group's edge keeps it.
+            None
+        };
+        self.drop_empty_groups();
         self.ui_dirty = true;
         self.session_dirty = true;
     }
@@ -903,7 +1962,7 @@ impl App {
     // ---- field, focus, layout --------------------------------------------
 
     fn open_field(&mut self, mode: &str) {
-        self.field_open = mode == "page";
+        self.field_open = mode == "page" || mode == "tabs";
         if let Some(ui) = &self.ui {
             let _ = ui.focus();
             self.focus = Target::Ui;
@@ -919,6 +1978,11 @@ impl App {
     }
 
     pub fn focus_target(&mut self, t: Target) {
+        if let Target::Page(id) = t {
+            if id != self.active && self.active_split().map(|s| s.contains(id)).unwrap_or(false) {
+                self.activate(id);
+            }
+        }
         if self.focus == t {
             return;
         }
@@ -954,8 +2018,19 @@ impl App {
         if self.regions.full || self.regions.capture.iter().any(|r| r.contains(p)) {
             return Target::Ui;
         }
-        if self.card.contains(p) && self.active_view().is_some() {
-            return Target::Page(self.active);
+        if self.card.contains(p) {
+            if self.active_split().is_some() {
+                let at = (p.x - self.card.x, p.y - self.card.y);
+                for (id, r) in self.page_rects() {
+                    if at.0 >= r.left && at.0 < r.right && at.1 >= r.top && at.1 < r.bottom && self.tab(id).map(|t| t.view.is_some()).unwrap_or(false) {
+                        return Target::Page(id);
+                    }
+                }
+                return Target::Ui;
+            }
+            if self.active_view().is_some() {
+                return Target::Page(self.active);
+            }
         }
         Target::Ui
     }
@@ -971,7 +2046,10 @@ impl App {
     pub fn local(&self, t: Target, p: POINT) -> POINT {
         match t {
             Target::Ui => p,
-            Target::Page(_) => POINT { x: p.x - self.card.x, y: p.y - self.card.y },
+            Target::Page(id) => {
+                let off = self.page_rects().into_iter().find(|(i, _)| *i == id).map(|(_, r)| (r.left, r.top)).unwrap_or((0, 0));
+                POINT { x: p.x - self.card.x - off.0, y: p.y - self.card.y - off.1 }
+            }
         }
     }
 
@@ -1042,11 +2120,12 @@ impl App {
         }
         self.ui_layer.place(0.0, 0.0, w as f32, h as f32, 0.0, 0.0);
         let bounds = RECT { left: 0, top: 0, right: bw, bottom: bh };
-        for t in &self.tabs {
+        for t in self.tabs.iter().chain(self.parked.values().flat_map(|p| p.tabs.iter())) {
             if let Some(v) = &t.view {
-                let _ = v.set_bounds(bounds);
+                let _ = v.place_at(0, 0, bounds.right, bounds.bottom);
             }
         }
+        self.place_pages();
         if let Some(ui) = &self.ui {
             let _ = ui.set_bounds(RECT { left: 0, top: 0, right: w, bottom: h });
         }
@@ -1079,7 +2158,7 @@ impl App {
     }
 
     pub fn parent_moved(&self) {
-        for t in &self.tabs {
+        for t in self.tabs.iter().chain(self.parked.values().flat_map(|p| p.tabs.iter())) {
             if let Some(v) = &t.view {
                 v.notify_parent_moved();
             }
@@ -1104,6 +2183,10 @@ impl App {
                 }
             }
             AppEvent::SleepAsked(id, json) => self.sleep_answer(id, &json),
+            AppEvent::ReaderAnswered(id, json) => self.reader_answer(id, &json),
+            AppEvent::VeilShown(id, host, selector, json) => self.veil_shown(id, &host, &selector, &json),
+            AppEvent::Float(a) => self.float_act(a),
+            AppEvent::FloatAnswer(id, json) => self.float_answer(id, &json),
             AppEvent::PopupFocus(h) => {
                 if let Some(p) = self.popups.iter().find(|p| p.hwnd.0 as isize == h) {
                     p.focus();
@@ -1177,13 +2260,15 @@ impl App {
                 let card = self.card;
                 let active = self.active;
                 let field_open = self.field_open;
+                let page_script = self.page_script();
+                let shown = self.shown_pages();
                 let Some(t) = self.tab_mut(id) else { return };
                 t.creating = false;
                 let _ = view.set_bounds(RECT { left: 0, top: 0, right: card.w, bottom: card.h });
                 if t.muted {
                     let _ = view.set_muted(true);
                 }
-                view.set_page_script(&crate::shield::page_script());
+                view.set_page_script(&page_script);
                 match std::mem::replace(&mut t.pending, Pending::None) {
                     Pending::Navigate(url) => {
                         let _ = view.navigate(&url);
@@ -1195,12 +2280,15 @@ impl App {
                     }
                     Pending::None => {}
                 }
-                if id == active {
+                if shown.contains(&id) {
                     let _ = view.set_visible(true);
                 } else {
                     let _ = view.set_memory_low(true);
                 }
                 t.view = Some(view);
+                if shown.len() > 1 {
+                    self.place_pages();
+                }
                 if id == active && !field_open {
                     self.focus_page();
                 }
@@ -1225,6 +2313,10 @@ impl App {
                             if let Some(h) = v["h"].as_str().filter(|h| h.len() < 8192) {
                                 self.pressed_link = Some((id, h.to_string()));
                             }
+                        } else if v["t"] == "veil" {
+                            if self.picking == Some(id) {
+                                self.veil_message(id, url, &v);
+                            }
                         } else if v["t"] == "cosmetic" {
                             let list = |k: &str| -> Vec<String> {
                                 v[k].as_array()
@@ -1243,6 +2335,19 @@ impl App {
                 ViewEvent::DocStart => {
                     if let (Some(js), Some(v)) = (crate::shield::custom_cosmetics(url), self.page_view(id)) {
                         let _ = v.eval(&js, |_| {});
+                    }
+                    // A new document ends the pointing begun on the last one.
+                    if self.picking == Some(id) {
+                        self.picking = None;
+                        events::set_picking(None);
+                        self.ui_dirty = true;
+                    }
+                    // A new document is the page itself, never its article.
+                    if let Some(t) = self.tab_mut(id) {
+                        if t.reader {
+                            t.reader = false;
+                            self.ui_dirty = true;
+                        }
                     }
                     return;
                 }
@@ -1272,7 +2377,9 @@ impl App {
                 let Some(t) = self.tab_mut(id) else { return };
                 t.title = title.clone();
                 let url = t.url.clone();
-                self.history.title(&url, &title);
+                if t.private.is_none() {
+                    self.history.title(&url, &title);
+                }
                 if id == active {
                     self.set_window_title();
                 }
@@ -1288,7 +2395,7 @@ impl App {
                     t.recorded = url.clone();
                 }
                 let title = t.title.clone();
-                if changed {
+                if changed && t.private.is_none() {
                     self.history.visit(&url, &title);
                     crate::window::schedule_history(self.hwnd);
                 }
@@ -1334,7 +2441,9 @@ impl App {
                         let _ = v.eval(&js, move |r| dlog!("probe {url}: {r}"));
                     }
                     let (url, title) = (t.url.clone(), t.title.clone());
-                    self.history.title(&url, &title);
+                    if t.private.is_none() {
+                        self.history.title(&url, &title);
+                    }
                 }
             }
             ViewEvent::History { back, forward } => {
@@ -1438,7 +2547,18 @@ impl App {
 
     fn shield_changed(&mut self) {
         crate::shield::configure(self.prefs.shield, &self.prefs.shield_paused);
-        let script = crate::shield::page_script();
+        self.rescript();
+    }
+
+    /// What every new document runs first: the blocker's sheet and scripts,
+    /// then the pointing mode and the site's hidden things.
+    fn page_script(&self) -> String {
+        format!("{}\n{}\n{}", crate::shield::page_script(), self.curtain.page_script(&Default::default()), FLOAT_WATCH)
+    }
+
+    /// The page script again, into every page, for their next documents.
+    fn rescript(&self) {
+        let script = self.page_script();
         for t in &self.tabs {
             if let Some(v) = &t.view {
                 v.set_page_script(&script);
@@ -1475,6 +2595,12 @@ impl App {
             return;
         }
         let Some(png) = png else { return };
+        if t.private.is_some() {
+            // Never written down: kept with the tab, gone with it.
+            t.icon_inline = format!("data:image/png;base64,{}", base64(&png));
+            t.icon_ver += 1;
+            return;
+        }
         let host = address::parts(&t.url).map(|p| p.host.to_ascii_lowercase()).unwrap_or_default();
         let key: String = host.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
         if key.is_empty() {
@@ -1599,7 +2725,8 @@ impl App {
         // A window the page sizes itself: a small window, unless Settings
         // says tabs, or Ctrl or the middle button asked for a tab.
         if req.size.is_some() && self.prefs.tabs_popup_windows && !(ctrl || middle) {
-            self.open_popup(req);
+            let private = self.tab(id).and_then(|t| t.private);
+            self.open_popup(req, private);
             return;
         }
         let nid = self.add_tab(&req.uri.clone(), Some(id), false);
@@ -1618,14 +2745,17 @@ impl App {
         self.popups.iter().position(|p| p.page_id == id || p.band_id == id)
     }
 
-    fn open_popup(&mut self, req: NewWindowRequest) {
+    fn open_popup(&mut self, req: NewWindowRequest, private: Option<u32>) {
         let (page_id, band_id) = (self.new_id(), self.new_id());
         let size = req.size;
-        let Ok(p) = Popup::open(self.hwnd, size, page_id, band_id, req) else { return };
+        let Ok(mut p) = Popup::open(self.hwnd, size, page_id, band_id, req) else { return };
+        p.private = private;
         let parent = p.hwnd;
         self.popups.push(p);
+        let space = self.space_profile();
         for (id, kind) in [(band_id, ViewKind::Ui), (page_id, ViewKind::Page)] {
-            let _ = self.engine.create_view(parent, id, kind, Host::Window, self.sink.clone(), move |r| {
+            let profile = if kind == ViewKind::Page { private_profile(private).or_else(|| space.clone()) } else { None };
+            let _ = self.engine.create_view_in(profile.as_ref(), parent, id, kind, Host::Window, self.sink.clone(), move |r| {
                 events::post(AppEvent::Ready(id, r))
             });
         }
@@ -1634,6 +2764,7 @@ impl App {
     fn popup_ready(&mut self, id: ViewId, view: View) {
         let Some(i) = self.popup_of(id) else { return };
         let ui_dir = self.ui_dir.clone();
+        let page_script = self.page_script();
         let p = &mut self.popups[i];
         if id == p.band_id {
             let _ = view.map_folder(UI_HOST, &ui_dir);
@@ -1641,7 +2772,7 @@ impl App {
             let _ = view.navigate(&format!("https://{UI_HOST}/popup.html"));
             p.band = Some(view);
         } else {
-            view.set_page_script(&crate::shield::page_script());
+            view.set_page_script(&page_script);
             if let Some(req) = p.request.take() {
                 let _ = req.fulfill(&view);
             }
@@ -1655,12 +2786,14 @@ impl App {
     fn popup_event(&mut self, i: usize, e: ViewEvent) {
         match e {
             ViewEvent::TitleChanged(title) => {
-                self.history.title(&self.popups[i].url, &title);
+                if self.popups[i].private.is_none() {
+                    self.history.title(&self.popups[i].url, &title);
+                }
                 self.popups[i].title = title;
                 self.popups[i].push();
             }
             ViewEvent::SourceChanged(url) if !url.is_empty() && url != "about:blank" => {
-                if history::key_of(&self.popups[i].url) != history::key_of(&url) {
+                if history::key_of(&self.popups[i].url) != history::key_of(&url) && self.popups[i].private.is_none() {
                     self.history.visit(&url, &self.popups[i].title);
                     crate::window::schedule_history(self.hwnd);
                 }
@@ -1811,8 +2944,397 @@ impl App {
                 }
             }
             Command::Settings => self.open_settings(),
+            Command::Reader => self.toggle_reader(active),
+            // The UI decides: raise the switcher, step down it while Ctrl is
+            // still held from the press that raised it, or put it away.
+            Command::SearchTabs => self.open_field("tabs"),
+            Command::Hide => self.toggle_hiding(),
+            Command::Hidden => {
+                self.reviewing = !self.reviewing;
+                if self.reviewing && self.picking.is_some() {
+                    self.stop_hiding();
+                }
+                if !self.reviewing {
+                    self.unpeek();
+                }
+            }
+            Command::UndoHide => self.undo_hiding(),
+            Command::NewPrivateTab => self.new_private_tab(),
+            Command::SplitView => self.split_key(),
+            Command::Space(n) => {
+                let shown: Vec<String> = self.spaces.iter().filter(|s| spaces::personal(s)).map(|s| s.id.clone()).collect();
+                if let Some(id) = shown.get(n) {
+                    self.switch_space(id);
+                }
+            }
         }
         self.ui_dirty = true;
+    }
+
+    // ---- Ctrl+K: switch to an open tab (Search's summon) -------------------
+
+    /// The open tabs that answer to what is typed, newest first, not the one
+    /// in front nor blank ones; and, with words typed, where Return takes
+    /// them when no tab does: a new tab, or this one when it is blank.
+    fn suggest_tabs(&self, text: &str, seq: &Value) {
+        let pretty: Vec<String> = self.tabs.iter().map(|t| address::pretty(&t.url)).collect();
+        let titles: Vec<String> = self.tabs.iter().map(|t| t.shown_title()).collect();
+        let pages: Vec<switcher::Page> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.id != self.active && !t.url.is_empty())
+            .map(|(i, t)| switcher::Page {
+                id: t.id,
+                label: &titles[i],
+                raw: if t.name.is_some() { &t.title } else { "" },
+                pretty: &pretty[i],
+                touched: t.touched,
+            })
+            .collect();
+        let items: Vec<Value> = switcher::open_pages(&pages, text)
+            .into_iter()
+            .filter_map(|id| {
+                let i = self.index(id)?;
+                let t = &self.tabs[i];
+                Some(json!({
+                    "id": id,
+                    "title": titles[i],
+                    "pretty": pretty[i],
+                    "icon": if t.icon.is_empty() { String::new() } else { format!("https://{ICON_HOST}/{}?v={}", t.icon, t.icon_ver) },
+                    "letter": t.letter(),
+                }))
+            })
+            .collect();
+        let words = text.trim();
+        let here = self.active_tab().map(|t| t.blank()).unwrap_or(true);
+        let fallback = if words.is_empty() || address::resolve(words, self.prefs.template()).is_none() {
+            Value::Null
+        } else {
+            let is_address = address::url_from(words).is_some() || address::file_url(words).is_some();
+            let title = match (is_address, here) {
+                (true, true) => "Open in this tab",
+                (true, false) => "Open in a new tab",
+                (false, true) => "Search in this tab",
+                (false, false) => "Search in a new tab",
+            };
+            json!({"title": title, "how": if here { "here" } else { "new" }})
+        };
+        self.post_ui(json!({"t": "suggest", "seq": seq, "tabs": items, "fallback": fallback}));
+    }
+
+    // ---- hiding page elements (Search's Curtain) ---------------------------
+
+    /// The site of the page in front, as hidden things are kept by.
+    fn here_host(&self) -> Option<String> {
+        self.active_tab().and_then(|t| curtain::host_of(&t.url))
+    }
+
+    /// Ctrl+Shift+H: point at things to hide them, or stop pointing.
+    fn toggle_hiding(&mut self) {
+        if self.picking.is_some() {
+            self.stop_hiding();
+            return;
+        }
+        let shapes = self.prefs.hiding_shapes;
+        let id = self.active;
+        let Some(t) = self.tab(id) else { return };
+        let (Some(view), Some(_)) = (&t.view, curtain::host_of(&t.url)) else { return };
+        let _ = view.eval(&format!("window.__officeVeil && window.__officeVeil.on({shapes})"), |_| {});
+        self.reviewing = false;
+        self.picking = Some(id);
+        events::set_picking(Some(id));
+        // The keys to the page, for the arrows that widen and narrow.
+        if self.field_open {
+            self.post_ui(json!({"t": "closeField"}));
+            self.field_open = false;
+        }
+        self.focus_page();
+        self.ui_dirty = true;
+    }
+
+    fn stop_hiding(&mut self) {
+        if let Some(id) = self.picking.take() {
+            if let Some(v) = self.tab(id).and_then(|t| t.view.as_ref()) {
+                let _ = v.eval("window.__officeVeil && window.__officeVeil.off()", |_| {});
+            }
+        }
+        events::set_picking(None);
+        self.ui_dirty = true;
+    }
+
+    /// A message from the pointing mode in the page.
+    fn veil_message(&mut self, id: ViewId, url: &str, v: &Value) {
+        if let Some(trouble) = v["trouble"].as_str() {
+            self.notice(&format!("Couldn't hide that — {}", trouble.chars().take(120).collect::<String>()));
+            return;
+        }
+        if v["off"].as_bool() == Some(true) {
+            self.picking = None;
+            events::set_picking(None);
+            self.ui_dirty = true;
+            return;
+        }
+        let Some(host) = curtain::host_of(url) else { return };
+        let s = |k: &str| v[k].as_str().filter(|x| !x.is_empty()).map(|x| x.chars().take(4000).collect::<String>());
+        let Some(selector) = s("selector") else { return };
+        let shape = v["shape"].as_object().map(|o| curtain::Shape {
+            width: o.get("width").and_then(Value::as_f64),
+            height: o.get("height").and_then(Value::as_f64),
+            dx: o.get("dx").and_then(Value::as_f64),
+            dy: o.get("dy").and_then(Value::as_f64),
+        });
+        let veil = Veil {
+            label: s("label").unwrap_or_else(|| selector.clone()),
+            selector,
+            note: Some(s("note").unwrap_or_default()),
+            date: curtain::now_2001(),
+            print: s("print"),
+            family: s("family"),
+            shape,
+        };
+        // A private tab writes nothing down, hidden.json included: taken off
+        // (or moved) on this page only.
+        if self.tab(id).map(|t| t.private.is_some()).unwrap_or(false) {
+            let (selector, target) = (veil.selector.clone(), veil.target());
+            let mut kept = Curtain::default();
+            for v in self.passing.get(&id).into_iter().flatten() {
+                kept.by_host.entry(host.clone()).or_default().push(v.clone());
+            }
+            let ok = if shape.is_some() { kept.shape(veil, &host) } else { kept.hide(veil, &host); true };
+            if !ok {
+                return;
+            }
+            self.passing.insert(id, kept.by_host.remove(&host).unwrap_or_default());
+            let css = self.private_css(id, &host);
+            if let Some(view) = self.tab(id).and_then(|t| t.view.as_ref()) {
+                let h = host.clone();
+                let check = if shape.is_some() { None } else { Some(target.as_str()) };
+                let _ = view.eval(&curtain::apply_js(&css, check), move |json| {
+                    events::post(AppEvent::VeilShown(id, h, selector, json))
+                });
+            }
+            return;
+        }
+        if let Some(shape) = shape {
+            if self.curtain.shape(veil, &host) {
+                self.reveil(&host);
+                let done = if shape.resized() { "Resized" } else { "Moved" };
+                self.notice(&format!("{done} — Ctrl+Z puts it back"));
+            }
+            return;
+        }
+        let (selector, target) = (veil.selector.clone(), veil.target());
+        self.curtain.hide(veil, &host);
+        self.reveil(&host);
+        // Said once the page shows it gone: one the page keeps on screen is
+        // neither kept nor listed.
+        let css = self.curtain.css(&host, None);
+        if let Some(view) = self.tab(id).and_then(|t| t.view.as_ref()) {
+            let h = host.clone();
+            let _ = view.eval(&curtain::apply_js(&css, Some(&target)), move |json| {
+                events::post(AppEvent::VeilShown(id, h, selector, json))
+            });
+        }
+    }
+
+    /// The site's stylesheet and what this private tab took off itself.
+    fn private_css(&self, id: ViewId, host: &str) -> String {
+        let mut css = self.curtain.css(host, None);
+        for v in self.passing.get(&id).into_iter().flatten() {
+            css.push('\n');
+            css.push_str(&v.rule());
+        }
+        css
+    }
+
+    fn veil_shown(&mut self, id: ViewId, host: &str, selector: &str, json: &str) {
+        if self.tab(id).map(|t| t.private.is_some()).unwrap_or(false) {
+            match json {
+                "true" => {
+                    if let Some(list) = self.passing.get_mut(&id) {
+                        list.retain(|v| v.selector != selector);
+                    }
+                    let css = self.private_css(id, host);
+                    if let Some(v) = self.tab(id).and_then(|t| t.view.as_ref()) {
+                        let _ = v.eval(&curtain::apply_js(&css, None), |_| {});
+                    }
+                    self.notice("The page keeps that on screen — try ↑ for what's around it");
+                }
+                "null" => self.notice("Changed on this page — Ctrl+Z puts it back"),
+                _ => self.notice("Hidden on this page — Ctrl+Z puts it back"),
+            }
+            return;
+        }
+        if json != "true" {
+            self.notice("Hidden — Ctrl+Z puts it back");
+            return;
+        }
+        self.curtain.restore(selector, host);
+        self.reveil(host);
+        self.notice("The page keeps that on screen — try ↑ for what's around it");
+    }
+
+    fn undo_hiding(&mut self) {
+        let Some(host) = self.here_host() else { return };
+        let id = self.active;
+        if self.active_tab().map(|t| t.private.is_some()).unwrap_or(false) {
+            if self.passing.get_mut(&id).and_then(|l| l.pop()).is_some() {
+                let css = self.private_css(id, &host);
+                if let Some(v) = self.active_view() {
+                    let _ = v.eval(&curtain::apply_js(&css, None), |_| {});
+                }
+                self.notice("It's back");
+            }
+            return;
+        }
+        if let Some(back) = self.curtain.undo(&host) {
+            self.reveil(&host);
+            self.notice(&format!("{} is back", back.label));
+        }
+    }
+
+    /// A site's hidden things as they now stand: saved, into every open page
+    /// of it, and into the next page every tab loads.
+    fn reveil(&mut self, host: &str) {
+        self.curtain.save();
+        self.rescript();
+        let js = curtain::apply_js(&self.curtain.css(host, None), None);
+        for t in &self.tabs {
+            if curtain::host_of(&t.url).as_deref() == Some(host) {
+                if let Some(v) = &t.view {
+                    if t.private.is_some() {
+                        let _ = v.eval(&curtain::apply_js(&self.private_css(t.id, host), None), |_| {});
+                    } else {
+                        let _ = v.eval(&js, |_| {});
+                    }
+                }
+            }
+        }
+        for p in &self.popups {
+            if curtain::host_of(&p.url).as_deref() == Some(host) {
+                if let Some(v) = &p.page {
+                    let _ = v.eval(&js, |_| {});
+                }
+            }
+        }
+        self.ui_dirty = true;
+    }
+
+    /// A row of the list under the pointer: that one thing back, outlined.
+    fn peek(&self, selector: &str) {
+        let Some(host) = self.here_host() else { return };
+        let Some(veil) = self.curtain.veils(&host).iter().find(|v| v.selector == selector) else { return };
+        let css = serde_json::to_string(&self.curtain.css(&host, Some(selector))).unwrap_or_default();
+        let target = serde_json::to_string(&veil.target()).unwrap_or_default();
+        if let Some(v) = self.active_view() {
+            let _ = v.eval(&format!("window.__officeVeil && window.__officeVeil.peek({css}, {target})"), |_| {});
+        }
+    }
+
+    fn unpeek(&self) {
+        let Some(host) = self.here_host() else { return };
+        let css = serde_json::to_string(&self.curtain.css(&host, None)).unwrap_or_default();
+        if let Some(v) = self.active_view() {
+            let _ = v.eval(&format!("window.__officeVeil && window.__officeVeil.unpeek({css})"), |_| {});
+        }
+    }
+
+    /// The list of what is hidden here, while it is up.
+    fn review_state(&self) -> Value {
+        if !self.reviewing {
+            return Value::Null;
+        }
+        let host = self.here_host();
+        let veils = host.as_deref().map(|h| self.curtain.veils(h)).unwrap_or(&[]);
+        let side = |s: &str| veils.iter().filter(|v| v.note.as_deref().unwrap_or("").ends_with(s)).count();
+        json!({
+            "host": host.clone().unwrap_or_else(|| "This page".into()),
+            "veils": veils.iter().map(|v| json!({"selector": v.selector, "label": v.label, "note": v.note})).collect::<Vec<_>>(),
+            // Most of them sat on the right: the panel goes left, off them.
+            "left": side("right") > side("left"),
+        })
+    }
+
+    // ---- reading mode (Search's Reader) ------------------------------------
+
+    /// The look an article wears: light unless reading mode follows the
+    /// window, as Search's `Reader.look`.
+    fn reader_look(&self) -> &str {
+        if self.prefs.reader_follows { &self.prefs.reader_look } else { "light" }
+    }
+
+    /// Strip the page back to its article, or, already reading, put the page
+    /// back. Leaving reloads it: putting the old markup back would give a
+    /// page that looks right and does nothing, its listeners gone.
+    fn toggle_reader(&mut self, id: ViewId) {
+        let look = self.reader_look().to_string();
+        let Some(t) = self.tab_mut(id) else { return };
+        let Some(view) = &t.view else {
+            if !t.url.is_empty() {
+                self.notice("Nothing to read on this page");
+            }
+            return;
+        };
+        if t.reader {
+            t.reader = false;
+            let _ = view.reload();
+            return;
+        }
+        if t.reading {
+            return;
+        }
+        let js = format!(
+            "(function (sheet, readerLook) {{
+{}
+}})({}, {})",
+            READER_JS,
+            Value::from(READER_CSS),
+            Value::from(look)
+        );
+        let asked = view.eval(&js, move |json| events::post(AppEvent::ReaderAnswered(id, json)));
+        t.reading = asked.is_ok();
+    }
+
+    fn reader_answer(&mut self, id: ViewId, json: &str) {
+        let Some(t) = self.tab_mut(id) else { return };
+        if !t.reading {
+            return;
+        }
+        t.reading = false;
+        if json == "\"read\"" {
+            t.reader = true;
+            self.ui_dirty = true;
+        } else if id == self.active {
+            self.notice("Nothing to read on this page");
+        }
+    }
+
+    /// The article's light, dark or system, chosen in its corner: kept for
+    /// the next one, and put on every article open now.
+    fn set_reader_look(&mut self, look: &str) {
+        if !matches!(look, "system" | "light" | "dark") {
+            return;
+        }
+        self.prefs.reader_look = look.to_string();
+        self.prefs.save();
+        let js = if look == "system" {
+            "document.documentElement.removeAttribute('data-office-look');".to_string()
+        } else {
+            format!("document.documentElement.setAttribute('data-office-look','{look}');")
+        };
+        for t in self.tabs.iter().filter(|t| t.reader) {
+            if let Some(v) = &t.view {
+                let _ = v.eval(&js, |_| {});
+            }
+        }
+        self.ui_dirty = true;
+    }
+
+    /// A line at the bottom of the page that says one thing and goes
+    /// (Search's announcement).
+    fn notice(&self, text: &str) {
+        self.post_ui(json!({"t": "notice", "text": text}));
     }
 
     fn open_settings(&mut self) {
@@ -1927,9 +3449,58 @@ impl App {
                 }
             }
             "regions" => self.set_regions(v),
+            "readerLook" => self.set_reader_look(v["look"].as_str().unwrap_or("")),
+            "veilPeek" => self.peek(v["selector"].as_str().unwrap_or("")),
+            "veilUnpeek" => self.unpeek(),
+            "veilRestore" => {
+                if let Some(host) = self.here_host() {
+                    if self.curtain.restore(v["selector"].as_str().unwrap_or(""), &host).is_some() {
+                        self.reveil(&host);
+                    }
+                }
+            }
+            "veilRestoreAll" => {
+                if let Some(host) = self.here_host() {
+                    self.curtain.restore_all(&host);
+                    self.reveil(&host);
+                    self.reviewing = false;
+                    self.notice("Everything is back");
+                }
+            }
+            "hideStart" => {
+                self.reviewing = false;
+                if self.picking.is_none() {
+                    self.toggle_hiding();
+                }
+            }
+            "reviewClose" => {
+                self.reviewing = false;
+                self.unpeek();
+            }
+            // Debug builds only: a key press fed in from the UI page over the
+            // DevTools port, for testing shortcuts without the real keyboard.
+            "debugKey" if cfg!(debug_assertions) => {
+                let k = crate::engine::KeyPress {
+                    vk: v["vk"].as_u64().unwrap_or(0) as u32,
+                    ctrl: v["ctrl"].as_bool().unwrap_or(false),
+                    shift: v["shift"].as_bool().unwrap_or(false),
+                    alt: v["alt"].as_bool().unwrap_or(false),
+                };
+                // As if pressed in the page in front.
+                if let Some(c) = events::command_for(self.active, k) {
+                    self.command(c);
+                }
+            }
             "go" => {
                 let how = v["how"].as_str().unwrap_or("here");
                 self.open(text, how, v["shift"].as_bool().unwrap_or(false));
+            }
+            "suggest" if v["tabs"].as_bool() == Some(true) => self.suggest_tabs(text, &v["seq"]),
+            "switch" => {
+                let id = v["id"].as_u64().unwrap_or(0);
+                if id != self.active && self.tab(id).is_some() {
+                    self.activate(id);
+                }
             }
             "suggest" => {
                 let items = self.history.suggest(text, 3);
@@ -1953,6 +3524,111 @@ impl App {
                 }
             }
             "newTab" => self.new_tab(),
+            "newPrivateTab" => self.new_private_tab(),
+            "pin" => {
+                if let Some(id) = v["id"].as_u64() {
+                    self.pin(id as ViewId);
+                }
+            }
+            "unpin" => {
+                if let Some(id) = v["id"].as_u64() {
+                    self.unpin(id as ViewId);
+                }
+            }
+            "pinHome" => {
+                if let Some(id) = v["id"].as_u64() {
+                    self.pin_home(id as ViewId);
+                }
+            }
+            "pinEdit" => {
+                if let Some(id) = v["id"].as_u64() {
+                    self.pin_edit(id as ViewId, &v);
+                }
+            }
+            "folderNew" => {
+                let parent = v["parent"].as_str().map(str::to_string);
+                let feed = v["feed"].as_str().map(str::to_string);
+                self.folder_new(v["name"].as_str().unwrap_or(""), parent, feed);
+            }
+            "folderEdit" => {
+                if let Some(id) = v["id"].as_str() {
+                    self.folder_edit(id, &v);
+                }
+            }
+            "folderDelete" => {
+                if let Some(id) = v["id"].as_str() {
+                    self.folder_delete(id);
+                }
+            }
+            "feedsRefresh" => self.refresh_feeds(),
+            "groupNew" | "groupJoin" | "groupLeave" | "groupEdit" | "groupUngroup" | "groupClose" => self.group_message(t, &v),
+            "splitStart" => self.split_key(),
+            "splitAdd" => {
+                let id = v["id"].as_u64().map(|i| i as ViewId);
+                self.split_add(id, v["stacked"].as_bool().unwrap_or(false));
+            }
+            "splitLeave" => {
+                if let Some(id) = v["id"].as_u64() {
+                    self.leave_split(id as ViewId);
+                    self.place_pages();
+                    self.after_split();
+                }
+            }
+            "splitEnd" => {
+                let a = self.active;
+                if let Some(i) = self.splits.iter().position(|s| s.contains(a)) {
+                    let gone = self.splits.remove(i);
+                    for t in gone.tabs.into_iter().filter(|t| *t != a) {
+                        if let Some(v) = self.tab(t).and_then(|t| t.view.as_ref()) {
+                            let _ = v.set_visible(false);
+                            let _ = v.set_memory_low(true);
+                        }
+                    }
+                    self.place_pages();
+                    self.after_split();
+                }
+            }
+            "splitTurn" | "splitEven" => {
+                let a = self.active;
+                if let Some(sp) = self.splits.iter_mut().find(|s| s.contains(a)) {
+                    if t == "splitTurn" { sp.turn() } else { sp.even_out() }
+                }
+                self.place_pages();
+                self.after_split();
+            }
+            "splitSeam" => {
+                let (gutter, least, c, sc) = (self.gutter(), self.least(), self.card, self.scale as f64);
+                let a = self.active;
+                let lane = v["lane"].as_u64().unwrap_or(0) as usize;
+                let seam = match v["index"].as_u64() {
+                    Some(index) => Seam::Pages { lane, index: index as usize },
+                    None => Seam::Lanes(lane),
+                };
+                if let (Some(sp), Some(at)) = (self.splits.iter_mut().find(|s| s.contains(a)), v["at"].as_f64()) {
+                    sp.drag(seam, at * sc, c.w as f64, c.h as f64, gutter, least);
+                }
+                self.place_pages();
+                self.after_split();
+            }
+            "spaceGo" => {
+                if let Some(id) = v["id"].as_str() {
+                    self.switch_space(&id.to_string());
+                }
+            }
+            "spaceNew" => {
+                let name = v["name"].as_str().unwrap_or("").trim().to_string();
+                self.add_space(if name.is_empty() { "Space".into() } else { name }, v["shares"].as_bool().unwrap_or(true));
+            }
+            "spaceEdit" => {
+                if let Some(id) = v["id"].as_str() {
+                    self.edit_space(id, &v);
+                }
+            }
+            "spaceDelete" => {
+                if let Some(id) = v["id"].as_str() {
+                    self.delete_space(&id.to_string());
+                }
+            }
             "reloadHard" => self.command(Command::ReloadHard),
             "rewind" => {
                 self.rewind = Some((
@@ -1995,20 +3671,20 @@ impl App {
             }
             "activate" => self.activate(id),
             "close" => self.close(id),
-            "move" => self.move_tab(id, v["to"].as_u64().unwrap_or(0) as usize),
+            "move" => self.move_before(id, v["before"].as_u64().map(|b| b as ViewId)),
             "duplicate" => self.duplicate(id),
             "reopen" => self.reopen(),
             "closeOthers" => {
-                let ids = self.tabs.iter().filter(|t| t.id != id).map(|t| t.id).collect();
+                let ids = self.tabs.iter().filter(|t| t.id != id && t.pin.is_none()).map(|t| t.id).collect();
                 self.activate(id);
                 self.close_many(ids);
             }
             "closeAbove" | "closeBelow" => {
                 let Some(i) = self.index(id) else { return };
                 let ids = if t == "closeAbove" {
-                    self.tabs[..i].iter().map(|t| t.id).collect()
+                    self.tabs[..i].iter().filter(|t| t.pin.is_none()).map(|t| t.id).collect()
                 } else {
-                    self.tabs[i + 1..].iter().map(|t| t.id).collect()
+                    self.tabs[i + 1..].iter().filter(|t| t.pin.is_none()).map(|t| t.id).collect()
                 };
                 self.close_many(ids);
             }
@@ -2022,9 +3698,17 @@ impl App {
                 }
             }
             "rename" => {
+                let mut pinned = false;
                 if let Some(t) = self.tab_mut(id) {
                     let n = text.trim();
                     t.name = (!n.is_empty()).then(|| n.to_string());
+                    if let Some(p) = t.pin.as_mut() {
+                        p.name = t.name.clone();
+                        pinned = true;
+                    }
+                }
+                if pinned {
+                    self.save_pins();
                 }
             }
             "copy" => {
@@ -2177,8 +3861,14 @@ impl App {
                     "url": t.url,
                     "edit": if t.url.is_empty() { String::new() } else { address::editable(&t.url) },
                     "rest": if self.prefs.tabs_address { address::at_rest(&t.url) } else { None },
-                    "icon": if t.icon.is_empty() { String::new() } else { format!("https://{ICON_HOST}/{}?v={}", t.icon, t.icon_ver) },
+                    "icon": if !t.icon_inline.is_empty() { t.icon_inline.clone() } else if t.icon.is_empty() { String::new() } else { format!("https://{ICON_HOST}/{}?v={}", t.icon, t.icon_ver) },
                     "letter": t.letter(),
+                    "private": t.private.is_some(),
+                    "group": t.group,
+                    "pin": t.pin.as_ref().map(|p| json!({
+                        "letter": p.letter, "row": p.row(), "folder": p.folder, "home": p.home,
+                        "away": history::key_of(&p.home) != history::key_of(&t.url),
+                    })),
                     "loading": t.loading && t.view.is_some(),
                     "asleep": (t.view.is_none() && !t.creating && !t.url.is_empty()),
                     "blank": t.blank(),
@@ -2201,6 +3891,35 @@ impl App {
             "forward": active.map(|t| t.can_forward()).unwrap_or(false),
             "prefs": self.prefs,
             "folded": self.folded,
+            "space": self.space,
+            "folders": self.folders.get(&self.space).cloned().unwrap_or_default(),
+            "groups": self.groups,
+            "split": self.active_split().map(|sp| {
+                let s = self.scale as f64;
+                let (c, gutter, least) = (self.card, self.gutter(), self.least());
+                let (pages, seams) = sp.geometry(c.w as f64, c.h as f64, gutter, least);
+                let css = |r: &split::R| json!({"x": (c.x as f64 + r.x) / s, "y": (c.y as f64 + r.y) / s, "w": r.w / s, "h": r.h / s});
+                json!({
+                    "pages": sp.tabs.iter().zip(&pages).map(|(id, r)| { let mut v = css(r); v["id"] = json!(id); v }).collect::<Vec<_>>(),
+                    "seams": seams.iter().map(|(seam, r)| {
+                        let mut v = css(r);
+                        match seam {
+                            Seam::Lanes(l) => { v["lane"] = json!(l); }
+                            Seam::Pages { lane, index } => { v["lane"] = json!(lane); v["index"] = json!(index); }
+                        }
+                        v["upright"] = json!(matches!((seam, sp.axis), (Seam::Lanes(_), split::Axis::Horizontal) | (Seam::Pages { .. }, split::Axis::Vertical)));
+                        v
+                    }).collect::<Vec<_>>(),
+                    "full": sp.full(),
+                    "axis": if sp.axis == split::Axis::Horizontal { "horizontal" } else { "vertical" },
+                })
+            }),
+            "spaces": self.spaces.iter().filter(|s| spaces::personal(s)).map(|s| json!({
+                "id": s.id, "name": s.name, "glyph": s.glyph(), "icon": s.symbol(),
+                "colour": s.colour, "own": s.owns_store(), "first": s.is_first(),
+            })).collect::<Vec<_>>(),
+            "icons": spaces::ICONS.iter().map(|(n, label, g)| json!([n, label, g])).collect::<Vec<_>>(),
+            "colours": spaces::COLOUR_NAMES,
             "anim": if self.anim.is_some() { FOLD_MS } else { 0.0 },
             "fullscreen": self.fullscreen,
             "maximized": unsafe { IsZoomed(self.hwnd) }.as_bool(),
@@ -2209,6 +3928,9 @@ impl App {
             "engine": address::engine_name(&self.prefs.search_engine),
             "canReopen": !self.closed.is_empty(),
             "site": active.and_then(|t| self.site_card(t)),
+            "reader": active.map(|t| t.reader && self.prefs.reader_follows).unwrap_or(false),
+            "picking": self.picking.is_some() && self.picking == Some(self.active),
+            "hidden": self.review_state(),
         });
         let _ = self.ui.as_ref().map(|ui| ui.post_json(&state.to_string()));
     }
@@ -2216,29 +3938,34 @@ impl App {
     // ---- saving -----------------------------------------------------------
 
     pub fn save_session(&self) {
-        let tabs: Vec<SavedTab> = self
-            .tabs
-            .iter()
-            .filter(|t| !t.url.is_empty())
-            .map(|t| SavedTab {
-                url: t.url.clone(),
-                title: t.title.clone(),
-                name: t.name.clone(),
-                muted: t.muted,
-                touched: t.touched,
-                icon: t.icon.clone(),
-                back: t.trail().back,
-                forward: t.trail().fwd,
-            })
-            .collect();
-        let active = self
-            .tabs
-            .iter()
-            .filter(|t| !t.url.is_empty())
-            .position(|t| t.id == self.active)
-            .map(|i| i as i64)
-            .unwrap_or(-1);
-        Session { tabs, active, folded: self.folded }.save();
+        let row = |tabs: &[Tab], active: ViewId, groups: &[TabGroup], splits: &[Split]| -> Session {
+            let kept = || tabs.iter().filter(|t| !t.url.is_empty() && t.private.is_none());
+            let used: Vec<TabGroup> = groups.iter().filter(|g| kept().any(|t| t.group.as_ref() == Some(&g.id))).cloned().collect();
+            let place = |id: ViewId| kept().position(|t| t.id == id);
+            Session {
+                splits: splits.iter().filter_map(|s| s.saved(place)).collect(),
+                tabs: kept().map(|t| t.saved()).collect(),
+                active: kept().position(|t| t.id == active).map(|i| i as i64).unwrap_or(-1),
+                folded: false,
+                space: None,
+                groups: (!used.is_empty()).then_some(used),
+            }
+        };
+        let mut rows: Vec<(String, Session)> = vec![(self.space.clone(), row(&self.tabs, self.active, &self.groups, &self.splits))];
+        for (id, p) in &self.parked {
+            rows.push((id.clone(), row(&p.tabs, p.active, &p.groups, &p.splits)));
+        }
+        // The first space's file also says what the window looked like.
+        if !rows.iter().any(|(id, _)| id == spaces::FIRST_ID) {
+            rows.push((spaces::FIRST_ID.to_string(), Session::load().unwrap_or_default()));
+        }
+        for (id, mut s) in rows {
+            if id == spaces::FIRST_ID {
+                s.folded = self.folded;
+                s.space = (self.space != spaces::FIRST_ID).then(|| self.space.clone());
+            }
+            s.save_space(&id);
+        }
     }
 
     pub fn save_history(&mut self) {
@@ -2252,10 +3979,48 @@ impl App {
         if let Some(s) = self.settings.take() {
             s.close();
         }
-        for t in &mut self.tabs {
+        for t in self.tabs.iter_mut().chain(self.parked.values_mut().flat_map(|p| p.tabs.iter_mut())) {
             t.view = None;
             t.pending = Pending::None;
         }
         self.ui = None;
     }
+}
+
+/// The in-memory profile of private store `n`.
+fn private_profile(n: Option<u32>) -> Option<Profile> {
+    n.map(|n| Profile { name: format!("private-{n}"), private: true })
+}
+
+/// Standard base64, for a private tab's icon kept as a data: address.
+fn base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn base64_matches() {
+        assert_eq!(super::base64(b""), "");
+        assert_eq!(super::base64(b"f"), "Zg==");
+        assert_eq!(super::base64(b"fo"), "Zm8=");
+        assert_eq!(super::base64(b"foobar"), "Zm9vYmFy");
+    }
+}
+
+/// How many folders deep the folder `id` goes, itself counted.
+fn subtree_height(list: &[PinFolder], id: &str) -> usize {
+    1 + list.iter().filter(|f| f.parent.as_deref() == Some(id)).map(|f| subtree_height(list, &f.id)).max().unwrap_or(0)
 }

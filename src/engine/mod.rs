@@ -93,6 +93,14 @@ pub trait Sink {
     fn blocks(&self, id: ViewId, url: &str, page: &str, kind: &str) -> bool;
 }
 
+/// A WebView2 profile: its own cookies and site data, by name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Profile {
+    pub name: String,
+    /// Kept in memory only (InPrivate).
+    pub private: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ViewKind {
     /// A web page tab.
@@ -374,6 +382,36 @@ impl Engine {
         sink: Rc<dyn Sink>,
         done: impl FnOnce(Result<View>) + 'static,
     ) -> Result<()> {
+        self.create_view_in(None, parent, id, kind, host, sink, done)
+    }
+
+    /// As `create_view`, in a WebView2 profile of its own: its own cookies
+    /// and site data (a space that keeps its own sign-ins), or, private,
+    /// kept only in memory and gone with the last view in it. All profiles
+    /// share this environment's browser process.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_view_in(
+        &self,
+        profile: Option<&Profile>,
+        parent: HWND,
+        id: ViewId,
+        kind: ViewKind,
+        host: Host,
+        sink: Rc<dyn Sink>,
+        done: impl FnOnce(Result<View>) + 'static,
+    ) -> Result<()> {
+        let options = match profile {
+            None => None,
+            Some(p) => {
+                let env10: ICoreWebView2Environment10 = self.env.cast()?;
+                let o = unsafe { env10.CreateCoreWebView2ControllerOptions()? };
+                unsafe {
+                    o.SetProfileName(&HSTRING::from(p.name.as_str()))?;
+                    o.SetIsInPrivateModeEnabled(p.private)?;
+                }
+                Some((env10, o))
+            }
+        };
         match host {
             Host::Visual(visual, layer) => {
                 let env3: ICoreWebView2Environment3 = self.env.cast()?;
@@ -390,7 +428,10 @@ impl Engine {
                         Ok(())
                     }),
                 );
-                unsafe { env3.CreateCoreWebView2CompositionController(parent, &handler) }
+                match &options {
+                    Some((env10, o)) => unsafe { env10.CreateCoreWebView2CompositionControllerWithOptions(parent, o, &handler) },
+                    None => unsafe { env3.CreateCoreWebView2CompositionController(parent, &handler) },
+                }
             }
             Host::Window => {
                 let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
@@ -402,7 +443,10 @@ impl Engine {
                         Ok(())
                     },
                 ));
-                unsafe { self.env.CreateCoreWebView2Controller(parent, &handler) }
+                match &options {
+                    Some((env10, o)) => unsafe { env10.CreateCoreWebView2ControllerWithOptions(parent, o, &handler) },
+                    None => unsafe { self.env.CreateCoreWebView2Controller(parent, &handler) },
+                }
             }
         }
     }
@@ -808,6 +852,37 @@ impl View {
     /// layer, so only the size matters; for a windowed one it is the rect.
     pub fn set_bounds(&self, rect: RECT) -> Result<()> {
         unsafe { self.controller.SetBounds(rect) }
+    }
+
+    /// The page moved into another window, drawn into `visual` there
+    /// (the floating video); `None` takes it back home to `parent`.
+    pub fn rehost(&self, parent: HWND, visual: Option<&IDCompositionVisual2>) -> Result<()> {
+        unsafe {
+            self.controller.SetParentWindow(parent)?;
+            if let Some(comp) = &self.comp {
+                match visual {
+                    Some(v) => comp.SetRootVisualTarget(v)?,
+                    None => {
+                        if let Some((home, _)) = &self.visual {
+                            comp.SetRootVisualTarget(home)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A page at `x`, `y` inside its layer, `w` by `h` (Split View); a view
+    /// in a window of its own is only sized.
+    pub fn place_at(&self, x: i32, y: i32, w: i32, h: i32) -> Result<()> {
+        if let Some((child, _)) = &self.visual {
+            unsafe {
+                child.SetOffsetX2(x as f32)?;
+                child.SetOffsetY2(y as f32)?;
+            }
+        }
+        self.set_bounds(RECT { left: 0, top: 0, right: w.max(1), bottom: h.max(1) })
     }
 
     /// A tab out of sight asks its page to keep less in memory (PLAN.md's
