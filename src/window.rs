@@ -580,6 +580,13 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 with_app(|app| app.filters_done());
                 LRESULT(0)
             }
+            crate::app::WM_EXT => {
+                with_app(|app| {
+                    app.ext_jobs_done();
+                    app.settle();
+                });
+                LRESULT(0)
+            }
             crate::app::WM_IMPORT => {
                 with_app(|app| app.import_done());
                 LRESULT(0)

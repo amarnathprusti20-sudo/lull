@@ -478,10 +478,24 @@ pub struct App {
     sync_others: Vec<String>,
     sync_last: f64,
     sync_problem: Option<String>,
+    /// Extensions: Lull's list, the stores loaded this run (and a page view
+    /// in each), icons as data: addresses, and Settings' line about them.
+    extensions: Vec<crate::extensions::Ext>,
+    ext_stores: std::collections::HashSet<String>,
+    ext_views: std::collections::HashMap<String, ViewId>,
+    ext_icons: std::collections::HashMap<String, String>,
+    ext_busy: bool,
+    ext_note: Option<String>,
 }
 
 /// Posted when live folders' feeds have been fetched.
 pub const WM_FEEDS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 8;
+/// An extension package fetched on its thread (EXT_JOBS holds it).
+pub const WM_EXT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 11;
+
+type ExtJob = Result<(Vec<u8>, String, Option<String>), String>;
+static EXT_JOBS: std::sync::Mutex<Vec<ExtJob>> = std::sync::Mutex::new(Vec::new());
+
 /// An import finished on its thread (IMPORTS holds it).
 pub const WM_IMPORT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 10;
 
@@ -583,6 +597,12 @@ impl App {
             sync_others: Vec::new(),
             sync_last: 0.0,
             sync_problem: None,
+            extensions: crate::extensions::read(),
+            ext_stores: Default::default(),
+            ext_views: Default::default(),
+            ext_icons: Default::default(),
+            ext_busy: false,
+            ext_note: None,
         };
         app.restore();
         app.refresh_feeds();
@@ -1724,6 +1744,381 @@ impl App {
             }
             self.push_passwords();
         }
+    }
+
+    // ---- extensions (Milestone 6; after Search's Extensions.swift) ------------
+
+    /// The store a new page view is in: "" for the main one, else its
+    /// WebView2 profile's name. None for a private tab (no extensions there,
+    /// as in Chrome) and, with Settings › Extensions everywhere off, for any
+    /// store but the main one.
+    fn ext_store_of(&self, id: ViewId) -> Option<String> {
+        let t = self.tab(id)?;
+        if t.private.is_some() {
+            return None;
+        }
+        match self.space_profile() {
+            None => Some(String::new()),
+            Some(_) if !self.prefs.extensions_everywhere => None,
+            Some(p) => Some(p.name),
+        }
+    }
+
+    /// A page view is ready: the first in its store this run makes the
+    /// store's extensions match Lull's list.
+    fn ext_view_ready(&mut self, id: ViewId) {
+        let Some(store) = self.ext_store_of(id) else { return };
+        if !self.ext_stores.insert(store.clone()) {
+            return;
+        }
+        self.ext_views.insert(store.clone(), id);
+        if let Some(v) = self.page_view(id) {
+            let s = store.clone();
+            let _ = v.extensions(move |list| events::post(AppEvent::ExtList(id, s, list)));
+        }
+    }
+
+    /// What a store has, against what Lull wants: missing ones added, ones
+    /// no longer wanted removed, each one on or off as it should be.
+    pub fn ext_reconcile(&mut self, view: ViewId, store: String, have: Vec<(String, String, bool)>) {
+        let Some(v) = self.page_view(view) else {
+            self.ext_stores.remove(&store);
+            return;
+        };
+        let wanted_ids: Vec<String> = self.extensions.iter().map(|e| e.id.clone()).filter(|i| !i.is_empty()).collect();
+        for (id, _, _) in have.iter().filter(|(id, ..)| !wanted_ids.contains(id)) {
+            let _ = v.extension_set(id, None);
+        }
+        for e in &self.extensions {
+            match have.iter().find(|(id, ..)| *id == e.id && !e.id.is_empty()) {
+                Some((id, _, on)) => {
+                    if *on != e.enabled {
+                        let _ = v.extension_set(id, Some(e.enabled));
+                    }
+                }
+                None => {
+                    let (key, s) = (e.key.clone(), store.clone());
+                    let folder = e.folder().to_string_lossy().into_owned();
+                    let _ = v.add_extension(&folder, move |r| events::post(AppEvent::ExtAdded(view, s, key, r)));
+                }
+            }
+        }
+    }
+
+    pub fn ext_added(&mut self, view: ViewId, store: String, key: String, result: Result<String, String>) {
+        let Some(i) = self.extensions.iter().position(|e| e.key == key) else { return };
+        match result {
+            Ok(id) => {
+                let enabled = self.extensions[i].enabled;
+                if self.extensions[i].id != id {
+                    self.extensions[i].id = id.clone();
+                    crate::extensions::write(&self.extensions);
+                }
+                if !enabled {
+                    if let Some(v) = self.page_view(view) {
+                        let _ = v.extension_set(&id, Some(false));
+                    }
+                }
+            }
+            Err(why) => {
+                self.ext_note = Some(format!("{} couldn't be loaded{}: {why}", self.extensions[i].name, if store.is_empty() { String::new() } else { " in a space with its own sign-ins".into() }));
+            }
+        }
+        self.ui_dirty = true;
+        self.push_extensions();
+    }
+
+    /// The same change in every store opened this run.
+    fn ext_everywhere(&self, id: &str, enable: Option<bool>) {
+        for view in self.ext_views.values() {
+            if let Some(v) = self.page_view(*view) {
+                let _ = v.extension_set(id, enable);
+            }
+        }
+    }
+
+    /// A newly installed extension, into every store opened this run.
+    fn ext_load_everywhere(&mut self, key: &str) {
+        let Some(e) = self.extensions.iter().find(|e| e.key == key) else { return };
+        let folder = e.folder().to_string_lossy().into_owned();
+        let views: Vec<(String, ViewId)> = self.ext_views.iter().map(|(s, v)| (s.clone(), *v)).collect();
+        let mut loaded = false;
+        for (store, view) in views {
+            if let Some(v) = self.page_view(view) {
+                let k = key.to_string();
+                let s = store.clone();
+                loaded |= v.add_extension(&folder, move |r| events::post(AppEvent::ExtAdded(view, s, k, r))).is_ok();
+            }
+        }
+        if !loaded {
+            // No page open yet: the next page's store takes it.
+            self.ext_stores.clear();
+            self.ext_views.clear();
+        }
+    }
+
+    fn push_extensions(&self) {
+        if let Some(s) = &self.settings {
+            let list: Vec<Value> = self
+                .extensions
+                .iter()
+                .map(|e| {
+                    let mut v = json!(e);
+                    v["iconData"] = json!(self.ext_icons.get(&e.key));
+                    v
+                })
+                .collect();
+            s.post(&json!({"t": "extensions", "list": list, "busy": self.ext_busy, "note": self.ext_note}).to_string());
+        }
+    }
+
+    /// Each extension's icon read once, as a data: address.
+    fn ext_fill_icons(&mut self) {
+        for e in &self.extensions {
+            if !self.ext_icons.contains_key(&e.key) {
+                let data = crate::extensions::icon_data(e).unwrap_or_default();
+                self.ext_icons.insert(e.key.clone(), data);
+            }
+        }
+    }
+
+    /// For the puzzle button: each enabled extension's name, icon, whether
+    /// it is pinned and has a popup.
+    fn ext_state(&self) -> Value {
+        let out: Vec<Value> = self
+            .extensions
+            .iter()
+            .filter(|e| e.enabled)
+            .map(|e| {
+                let icon = self.ext_icons.get(&e.key).filter(|d| !d.is_empty());
+                json!({"key": e.key, "name": e.name, "icon": icon, "pinned": e.pinned, "popup": e.popup.is_some(), "ready": !e.id.is_empty()})
+            })
+            .collect();
+        Value::Array(out)
+    }
+
+    /// An extension's button pressed: its popup in a small window, in the
+    /// store of the tab in front.
+    fn ext_press(&mut self, key: &str) {
+        let Some(e) = self.extensions.iter().find(|e| e.key == key) else { return };
+        if e.id.is_empty() {
+            self.ext_note = Some(format!("{} is still loading", e.name));
+            return;
+        }
+        let page = e.popup.clone().unwrap_or_else(|| "".into());
+        if page.is_empty() {
+            return;
+        }
+        let url = format!("chrome-extension://{}/{}", e.id, page);
+        let private = None;
+        let (page_id, band_id) = (self.new_id(), self.new_id());
+        let Ok(mut p) = Popup::open(self.hwnd, Some((380, 560)), page_id, band_id, None, &url) else { return };
+        p.private = private;
+        let parent = p.hwnd;
+        self.popups.push(p);
+        let space = self.space_profile().filter(|_| self.prefs.extensions_everywhere);
+        for (id, kind) in [(band_id, ViewKind::Ui), (page_id, ViewKind::Page)] {
+            let profile = if kind == ViewKind::Page { space.clone() } else { None };
+            let _ = self.engine.create_view_in(profile.as_ref(), parent, id, kind, Host::Window, self.sink.clone(), move |r| {
+                events::post(AppEvent::Ready(id, r))
+            });
+        }
+    }
+
+    /// Settings › Extensions asked to add one: a store link (fetched on a
+    /// thread), a package file, or an unpacked folder.
+    fn ext_install(&mut self, v: &Value) {
+        let owner = self.settings.as_ref().map(|s| s.hwnd()).unwrap_or(self.hwnd);
+        let hwnd = self.hwnd.0 as isize;
+        match v["how"].as_str().unwrap_or("") {
+            "link" => {
+                let Some(w) = crate::extensions::wanted(v["text"].as_str().unwrap_or("")) else {
+                    self.ext_note = Some("That isn't a Chrome Web Store, Edge Add-ons or Firefox Add-ons link".into());
+                    return self.push_extensions();
+                };
+                self.ext_busy = true;
+                self.ext_note = None;
+                std::thread::spawn(move || {
+                    let firefox = matches!(w, crate::extensions::Wanted::Firefox(_));
+                    let from = match &w {
+                        crate::extensions::Wanted::Chrome(id) => id.clone(),
+                        crate::extensions::Wanted::Firefox(s) => s.clone(),
+                    };
+                    let job = crate::extensions::fetch(&w).map(|bytes| (bytes, if firefox { "firefox" } else { "chrome" }.to_string(), Some(from)));
+                    EXT_JOBS.lock().unwrap().push(job);
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(HWND(hwnd as *mut _)), WM_EXT, WPARAM(0), LPARAM(0));
+                    }
+                });
+            }
+            "file" => {
+                let path = if cfg!(debug_assertions) && v["path"].is_string() {
+                    v["path"].as_str().map(str::to_string)
+                } else {
+                    crate::window::pick_file(owner, "Choose an extension package", "Extensions (*.crx; *.zip; *.xpi)", "*.crx;*.zip;*.xpi")
+                };
+                let Some(path) = path else { return };
+                let firefox = path.to_ascii_lowercase().ends_with(".xpi");
+                let job = std::fs::read(&path).map_err(|e| e.to_string()).map(|b| (b, if firefox { "firefox" } else { "file" }.to_string(), None));
+                EXT_JOBS.lock().unwrap().push(job);
+                self.ext_jobs_done();
+            }
+            "folder" => {
+                let path = if cfg!(debug_assertions) && v["path"].is_string() {
+                    v["path"].as_str().map(str::to_string)
+                } else {
+                    crate::window::pick_folder(owner, "Choose an unpacked extension's folder (with its manifest.json)")
+                };
+                let Some(path) = path else { return };
+                let folder = std::path::PathBuf::from(&path);
+                if !folder.join("manifest.json").exists() {
+                    self.ext_note = Some("That folder has no manifest.json".into());
+                    return self.push_extensions();
+                }
+                if let Some(old) = self.extensions.iter().position(|e| e.source == "folder" && e.from.as_deref() == Some(path.as_str())) {
+                    let gone = self.extensions.remove(old);
+                    self.ext_everywhere(&gone.id, None);
+                }
+                let report = crate::extensions::check(&folder, false);
+                let key = crate::extensions::new_key(folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().as_str());
+                if let Some(e) = crate::extensions::describe(&folder, &key, "folder", Some(path.clone()), report) {
+                    self.ext_note = Some(format!("Added {}", e.name));
+                    self.extensions.push(e);
+                    crate::extensions::write(&self.extensions);
+                    self.ext_load_everywhere(&key);
+                }
+                self.ui_dirty = true;
+                self.push_extensions();
+            }
+            _ => {}
+        }
+        self.push_extensions();
+    }
+
+    /// Packages fetched or read: unpacked, converted, checked and loaded.
+    pub fn ext_jobs_done(&mut self) {
+        let jobs: Vec<_> = std::mem::take(&mut *EXT_JOBS.lock().unwrap());
+        for job in jobs {
+            self.ext_busy = false;
+            let (bytes, source, from) = match job {
+                Ok(j) => j,
+                Err(why) => {
+                    self.ext_note = Some(format!("Not added: {why}"));
+                    continue;
+                }
+            };
+            let Some(zip) = crate::extensions::zip_of(&bytes) else {
+                self.ext_note = Some("Not added: that isn't an extension package".into());
+                continue;
+            };
+            // An update of one already here goes into its folder.
+            let existing = from.as_ref().and_then(|f| self.extensions.iter().position(|e| e.from.as_ref() == Some(f) && e.source == source));
+            let key = match existing {
+                Some(i) => self.extensions[i].key.clone(),
+                None => crate::extensions::new_key(from.as_deref().unwrap_or("ext")),
+            };
+            let folder = crate::extensions::root().join(&key);
+            if let Err(why) = crate::extensions::unpack(zip, &folder) {
+                self.ext_note = Some(format!("Not added: {why}"));
+                continue;
+            }
+            let firefox = source == "firefox";
+            let mut notes = Vec::new();
+            if firefox {
+                match crate::extensions::firefox_to_chrome(&folder) {
+                    Ok(n) => notes = n,
+                    Err(why) => {
+                        self.ext_note = Some(format!("Not added: {why}"));
+                        continue;
+                    }
+                }
+            }
+            let mut report = crate::extensions::check(&folder, firefox);
+            report.limited.extend(notes);
+            let Some(mut e) = crate::extensions::describe(&folder, &key, &source, from, report) else {
+                self.ext_note = Some("Not added: its manifest.json doesn't read".into());
+                continue;
+            };
+            self.ext_icons.remove(&key);
+            match existing {
+                Some(i) => {
+                    let old = &self.extensions[i];
+                    e.enabled = old.enabled;
+                    e.pinned = old.pinned;
+                    let was = old.version.clone();
+                    let old_id = old.id.clone();
+                    self.ext_note = Some(if was == e.version { format!("{} is up to date", e.name) } else { format!("Updated {} to {}", e.name, e.version) });
+                    self.extensions[i] = e;
+                    // Loaded again from its folder: WebView2 keeps the later one.
+                    self.ext_everywhere(&old_id, None);
+                }
+                None => {
+                    self.ext_note = Some(format!("Added {}", e.name));
+                    self.extensions.push(e);
+                }
+            }
+            crate::extensions::write(&self.extensions);
+            self.ext_load_everywhere(&key);
+        }
+        self.ui_dirty = true;
+        self.push_extensions();
+    }
+
+    fn ext_message(&mut self, t: &str, v: &Value) {
+        let key = v["key"].as_str().unwrap_or("").to_string();
+        let Some(i) = self.extensions.iter().position(|e| e.key == key) else {
+            if t == "extInstall" {
+                self.ext_install(v);
+            }
+            return;
+        };
+        match t {
+            "extEnable" => {
+                let on = v["on"].as_bool().unwrap_or(true);
+                self.extensions[i].enabled = on;
+                let id = self.extensions[i].id.clone();
+                self.ext_everywhere(&id, Some(on));
+            }
+            "extPin" => self.extensions[i].pinned = v["on"].as_bool().unwrap_or(!self.extensions[i].pinned),
+            "extRemove" => {
+                let e = self.extensions.remove(i);
+                self.ext_everywhere(&e.id, None);
+                if e.source != "folder" {
+                    let _ = std::fs::remove_dir_all(e.folder());
+                }
+                self.ext_icons.remove(&e.key);
+                self.ext_note = Some(format!("Removed {}", e.name));
+            }
+            "extUpdate" => {
+                let e = &self.extensions[i];
+                match (e.source.as_str(), e.from.clone()) {
+                    ("chrome", Some(id)) => return self.ext_install(&json!({"how": "link", "text": id})),
+                    ("firefox", Some(slug)) => return self.ext_install(&json!({"how": "link", "text": format!("https://addons.mozilla.org/firefox/addon/{slug}/")})),
+                    ("folder", Some(_)) => {
+                        let id = e.id.clone();
+                        let key = e.key.clone();
+                        self.ext_everywhere(&id, None);
+                        self.ext_load_everywhere(&key);
+                        self.ext_note = Some(format!("Reloaded {}", self.extensions[i].name));
+                    }
+                    _ => self.ext_note = Some("Added from a file: add the newer file to update it".into()),
+                }
+            }
+            "extOptions" => {
+                let e = &self.extensions[i];
+                let m = crate::extensions::read_manifest(&e.folder()).unwrap_or(Value::Null);
+                let page = m["options_ui"]["page"].as_str().or(m["options_page"].as_str()).map(|p| p.trim_start_matches('/').to_string());
+                if let (Some(page), false) = (page, e.id.is_empty()) {
+                    let url = format!("chrome-extension://{}/{}", e.id, page);
+                    let id = self.add_tab(&url, None, true);
+                    self.activate(id);
+                }
+            }
+            _ => {}
+        }
+        crate::extensions::write(&self.extensions);
+        self.ui_dirty = true;
+        self.push_extensions();
     }
 
     // ---- sync (after Search's Sync.swift) --------------------------------------
@@ -3177,6 +3572,8 @@ impl App {
     pub fn handle(&mut self, event: AppEvent) {
         match event {
             AppEvent::Ready(id, result) => self.on_ready(id, result),
+            AppEvent::ExtList(view, store, list) => self.ext_reconcile(view, store, list),
+            AppEvent::ExtAdded(view, store, key, r) => self.ext_added(view, store, key, r),
             AppEvent::View(id, e) => self.on_view_event(id, e),
             AppEvent::Key(id, c) => {
                 dlog!("key {id}: {c:?}");
@@ -3251,6 +3648,7 @@ impl App {
             // Downloads land in the space on screen's own folder, if it has one.
             let folder = self.spaces.iter().find(|s| s.id == self.space).and_then(|s| s.rest.get("downloads")).and_then(Value::as_str).map(std::path::PathBuf::from);
             crate::engine::set_downloads_folder(folder);
+            self.ext_fill_icons();
             self.push_state();
         }
         if self.session_dirty {
@@ -3295,6 +3693,7 @@ impl App {
                 let field_open = self.field_open;
                 let page_script = self.page_script();
                 let shown = self.shown_pages();
+                let ext_store = self.ext_store_of(id);
                 let Some(t) = self.tab_mut(id) else { return };
                 t.creating = false;
                 let _ = view.set_bounds(RECT { left: 0, top: 0, right: card.w, bottom: card.h });
@@ -3327,6 +3726,9 @@ impl App {
                 }
                 self.comp.commit();
                 self.ui_dirty = true;
+                if ext_store.is_some() {
+                    self.ext_view_ready(id);
+                }
             }
         }
     }
@@ -3862,7 +4264,7 @@ impl App {
     fn open_popup(&mut self, req: NewWindowRequest, private: Option<u32>) {
         let (page_id, band_id) = (self.new_id(), self.new_id());
         let size = req.size;
-        let Ok(mut p) = Popup::open(self.hwnd, size, page_id, band_id, req) else { return };
+        let Ok(mut p) = Popup::open(self.hwnd, size, page_id, band_id, Some(req), "") else { return };
         p.private = private;
         let parent = p.hwnd;
         self.popups.push(p);
@@ -3889,6 +4291,8 @@ impl App {
             view.set_page_script(&page_script);
             if let Some(req) = p.request.take() {
                 let _ = req.fulfill(&view);
+            } else if !p.url.is_empty() {
+                let _ = view.navigate(&p.url);
             }
             let _ = view.set_visible(true);
             let _ = view.focus();
@@ -4539,6 +4943,8 @@ impl App {
                     self.push_passwords();
                 }
                 "importSources" => self.push_import_sources(),
+                "extensions" => self.push_extensions(),
+                "extInstall" | "extEnable" | "extPin" | "extRemove" | "extUpdate" | "extOptions" => self.ext_message(t, &v),
                 "syncOn" => {
                     let owner = self.settings.as_ref().map(|s| s.hwnd()).unwrap_or(self.hwnd);
                     let path = if cfg!(debug_assertions) && v["path"].is_string() {
@@ -4760,6 +5166,15 @@ impl App {
                 }
             }
             "pwFillGo" | "pwKeep" | "pwDrop" | "pwNever" | "pwFillAway" => self.password_answer(t, &v),
+            "extPress" => {
+                let key = v["key"].as_str().unwrap_or("").to_string();
+                self.ext_press(&key);
+            }
+            "extPinUi" => {
+                let key = v["key"].as_str().unwrap_or("").to_string();
+                self.ext_message("extPin", &json!({"key": key, "on": v["on"]}));
+            }
+            "extManage" => self.open_settings(),
             "bookmarks" | "bmOpen" | "bmOpenAll" | "bmTab" | "bmAdd" | "bmEdit" | "bmMove" | "bmDelete" | "bmFolder" => self.bookmark_message(t, &v),
             "spread" => {
                 self.spread = v["on"].as_bool().unwrap_or(!self.spread);
@@ -5145,6 +5560,7 @@ impl App {
         if !self.ui_ready {
             return;
         }
+        let exts = self.ext_state();
         let tabs: Vec<Value> = self
             .tabs
             .iter()
@@ -5185,6 +5601,7 @@ impl App {
             "bookmarked": active.map(|t| crate::bookmarks::for_url(&self.bookmarks, &t.url).is_some()).unwrap_or(false),
             "bookmarks": if self.bookmarks_open { json!(self.bookmarks) } else { Value::Null },
             "bookmarkCard": self.bookmark_card,
+            "extensions": exts,
             "pwFill": active.filter(|t| !t.pw_fill.is_empty()).map(|t| json!({"host": crate::vault::site_of(&t.url).map(|s| s.split_once("://").map(|x| x.1.to_string()).unwrap_or(s)), "accounts": t.pw_fill})),
             "pwOffer": active.and_then(|t| t.pw_offer.as_ref()).map(|(site, user, _, changed)| json!({"host": site.split_once("://").map(|x| x.1).unwrap_or(site), "user": user, "changed": changed})),
             "active": self.active,

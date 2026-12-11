@@ -33,6 +33,7 @@ mod floater;
 mod bookmarks;
 mod pins;
 mod vault;
+mod extensions;
 mod sync;
 mod hello;
 mod crypt;

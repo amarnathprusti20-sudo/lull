@@ -237,6 +237,54 @@ function routes() {
 
 const PW = { list: [], never: [], shown: {}, timers: {}, filter: '', adding: null };
 let SYNC = {};
+const EX = { list: [], busy: false, note: '', link: '', open: null };
+
+/// Settings › Extensions: add from a store link, a package or a folder,
+/// each with its report of what works in Lull.
+function extensionsGroup() {
+  const rows = [];
+  const add = el('div'); add.style.display = 'flex'; add.style.gap = '8px'; add.style.alignItems = 'center';
+  const link = el('input'); link.type = 'text'; link.id = 'ext-link'; link.placeholder = 'Chrome Web Store or Firefox Add-ons link'; link.value = EX.link;
+  link.oninput = () => { EX.link = link.value; };
+  const go = pill(EX.busy ? 'Adding…' : 'Add', () => { const v = link.value.trim(); if (!v) return; EX.link = ''; post({ t: 'extInstall', how: 'link', text: v }); }, EX.busy);
+  link.onkeydown = e => { if (e.key === 'Enter') go.onclick(); };
+  add.append(link, go);
+  rows.push(item('Add an extension', 'Paste its page’s address from the Chrome Web Store, Edge Add-ons or Firefox Add-ons. Firefox add-ons are converted to run here', add));
+  const more = el('div'); more.style.display = 'flex'; more.style.gap = '8px';
+  more.append(pill('From a File…', () => post({ t: 'extInstall', how: 'file' })), pill('Unpacked Folder…', () => post({ t: 'extInstall', how: 'folder' })));
+  rows.push(item('Or from your PC', 'A .crx, .zip or .xpi package, or a folder with a manifest.json (for developers: reload it with Update)', more, { sub: true }));
+  if (EX.note) rows.push(item(EX.note, null, null, { sub: true }));
+  rows.push(item('Extensions in every space', 'Also in spaces with their own sign-ins and in other profiles. Each of those runs its own copy, which uses more memory', toggle('extensions.everywhere')));
+  for (const x of EX.list) {
+    const box = el('div'); box.style.display = 'flex'; box.style.gap = '6px'; box.style.alignItems = 'center'; box.style.flexWrap = 'wrap';
+    const sw = el('input'); sw.type = 'checkbox'; sw.checked = x.enabled; sw.title = x.enabled ? 'On' : 'Off';
+    sw.onchange = () => post({ t: 'extEnable', key: x.key, on: sw.checked });
+    box.append(sw,
+      pill(x.pinned ? 'Unpin' : 'Pin', () => post({ t: 'extPin', key: x.key, on: !x.pinned })),
+      pill('Options', () => post({ t: 'extOptions', key: x.key })),
+      pill(x.source === 'folder' ? 'Reload' : 'Update', () => post({ t: 'extUpdate', key: x.key })),
+      pill(EX.open === x.key ? 'Hide Report' : 'Report', () => { EX.open = EX.open === x.key ? null : x.key; render(); }));
+    const del = pill('Remove', () => {
+      if (del.dataset.sure) { post({ t: 'extRemove', key: x.key }); return; }
+      del.dataset.sure = '1'; del.textContent = 'Remove for good'; del.classList.add('danger');
+    });
+    box.append(del);
+    const from = { chrome: 'Chrome Web Store', firefox: 'Firefox Add-ons, converted', file: 'a file', folder: 'a folder' }[x.source] || '';
+    const r = x.report || {};
+    const sum = [r.wont && r.wont.length ? `${r.wont.length} won’t work` : null, r.limited && r.limited.length ? `${r.limited.length} with limits` : null].filter(Boolean).join(', ');
+    let below = null;
+    if (EX.open === x.key) {
+      below = el('div'); below.className = 'report';
+      for (const [title, items, cls] of [['Works', r.works, 'ok'], ['Works with limits', r.limited, 'meh'], ['Won’t work', r.wont, 'no']]) {
+        if (!items || !items.length) continue;
+        below.append(el('div', 'rh ' + cls, title));
+        const ul = el('ul'); for (const i of items) ul.append(el('li', null, i)); below.append(ul);
+      }
+    }
+    rows.push(item(x.name + (x.version ? ` ${x.version}` : ''), `From ${from}${sum ? ' · ' + sum : ''}`, box, { sub: true, below }));
+  }
+  return rows;
+}
 
 /// Settings › Sync: a folder your computers share (OneDrive, Dropbox, a
 /// network drive), in the Mac version's own format, so Macs can join too.
@@ -431,6 +479,7 @@ function render() {
     group('Passwords', passwords()),
     group('Import', importing()),
     group('Sync', syncing()),
+    group('Extensions', extensionsGroup()),
     group('Profiles', profiles()),
     group('Send Links to a Space', routes()),
     group('Opening', [
@@ -466,6 +515,7 @@ wv && wv.addEventListener('message', e => {
     clearTimeout(PW.timers[k]);
     PW.timers[k] = setTimeout(() => { delete PW.shown[k]; render(); }, m.password != null ? 20000 : 3000);
   }
+  else if (m.t === 'extensions') { EX.list = m.list || []; EX.busy = !!m.busy; EX.note = m.note || ''; render(); }
   else if (m.t === 'importSources') { IM.sources = m.sources || []; if (IM.sources.length && !IM.pick) IM.pick = IM.sources[0].name; render(); }
   else if (m.t === 'imported') {
     IM.busy = false;
@@ -487,3 +537,4 @@ wv && wv.addEventListener('message', e => {
 post({ t: 'ready' });
 post({ t: 'passwords' });
 post({ t: 'importSources' });
+post({ t: 'extensions' });

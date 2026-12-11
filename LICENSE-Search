@@ -18,6 +18,7 @@ Ported so far:
 - Bookmarks and their file format (bookmarks.json), the password vault, the
   sign-in watcher and fill (src/page/forms.js, from Forms.swift), importing
   from other browsers, and sync through a folder (Sync.swift, SyncMerge.swift)
+- Extensions: the puzzle button, pinned buttons and popups (Extensions.swift)
 
 ----------------------------------------------------------------------------
 

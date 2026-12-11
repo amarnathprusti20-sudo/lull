@@ -126,8 +126,46 @@ function helmDoors() {
     });
     out.push(d);
   }
+  return out.concat(extDoors());
+}
+
+// Extensions (after Search's Extensions.swift): the pinned ones beside a
+// puzzle button, which lists every one. Nothing with none installed.
+function extDoors() {
+  const list = S.extensions || [];
+  if (!list.length) return [];
+  const press = x => () => { if (!x.popup) { notice(`${x.name} has no button page`); return; } post({ t: 'extPress', key: x.key }); };
+  const iconOf = (x, d) => {
+    if (x.icon) { const img = el('img', 'exticon'); img.src = x.icon; d.textContent = ''; d.append(img); }
+    else d.textContent = (x.name || '?').charAt(0).toUpperCase();
+  };
+  const out = [];
+  for (const x of list.filter(x => x.pinned)) {
+    const d = door('', 'ext', press(x), x.name);
+    iconOf(x, d);
+    d.addEventListener('contextmenu', e => {
+      e.preventDefault();
+      const r = d.getBoundingClientRect();
+      showMenu(r.left, r.bottom + 4, [
+        ['Unpin', () => post({ t: 'extPinUi', key: x.key, on: false }), true],
+        ['Manage Extensions…', () => post({ t: 'extManage' }), true],
+      ]);
+    });
+    out.push(d);
+  }
+  const puzzle = door('\uEA86', 'puzzle', null, 'Extensions');
+  puzzle.addEventListener('click', () => {
+    const r = puzzle.getBoundingClientRect();
+    const items = list.map(x => [x.name + (x.ready ? '' : ' (loading)'), press(x), x.ready, x.icon || 'globe', x.pinned ? 'Pinned beside the address' : null]);
+    items.push(null);
+    for (const x of list) items.push([(x.pinned ? 'Unpin ' : 'Pin ') + x.name, () => post({ t: 'extPinUi', key: x.key, on: !x.pinned }), true]);
+    items.push(null, ['Manage Extensions…', () => post({ t: 'extManage' }), true]);
+    showMenu(r.left, r.bottom + 4, items);
+  });
+  out.push(puzzle);
   return out;
 }
+
 
 /// Back or Forward: a click goes one page; held or right-clicked, a list of
 /// every page that way, nearest at the top.

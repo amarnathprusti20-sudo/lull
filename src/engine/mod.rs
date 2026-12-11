@@ -362,6 +362,8 @@ impl Engine {
                 // tab, and Chromium's low-memory mode.
                 let options = webview2_com::CoreWebView2EnvironmentOptions::default();
                 options.set_additional_browser_arguments(BROWSER_ARGS.to_string());
+                // Extensions (Milestone 6): loaded per profile by Lull.
+                options.set_are_browser_extensions_enabled(true);
                 // lull:// pages (lull://memory) are answered by Lull itself.
                 let lull = webview2_com::CoreWebView2CustomSchemeRegistration::new("lull".into());
                 lull.set_treat_as_secure(true);
@@ -1063,6 +1065,87 @@ impl View {
                 &done,
             )
         }
+    }
+
+    /// The extensions in this view's profile: (id, name, enabled).
+    pub fn extensions(&self, done: impl FnOnce(Vec<(String, String, bool)>) + 'static) -> Result<()> {
+        let wv13: ICoreWebView2_13 = self.webview.cast()?;
+        let p7: ICoreWebView2Profile7 = unsafe { wv13.Profile()? }.cast()?;
+        let handler = webview2_com::ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
+            let mut out = Vec::new();
+            if let (Ok(()), Some(list)) = (hr, list) {
+                let mut n = 0u32;
+                unsafe {
+                    let _ = list.Count(&mut n);
+                    for i in 0..n {
+                        let Ok(e) = list.GetValueAtIndex(i) else { continue };
+                        let mut id = windows::core::PWSTR::null();
+                        let mut name = windows::core::PWSTR::null();
+                        let mut on = windows::core::BOOL::default();
+                        let _ = e.Id(&mut id);
+                        let _ = e.Name(&mut name);
+                        let _ = e.IsEnabled(&mut on);
+                        out.push((CoTaskMemPWSTR::from(id).to_string(), CoTaskMemPWSTR::from(name).to_string(), on.as_bool()));
+                    }
+                }
+            }
+            done(out);
+            Ok(())
+        }));
+        unsafe { p7.GetBrowserExtensions(&handler) }
+    }
+
+    /// Loads an unpacked extension's folder into this view's profile; `done`
+    /// gets its id, or the reason WebView2 gave.
+    pub fn add_extension(&self, folder: &str, done: impl FnOnce(std::result::Result<String, String>) + 'static) -> Result<()> {
+        let wv13: ICoreWebView2_13 = self.webview.cast()?;
+        let p7: ICoreWebView2Profile7 = unsafe { wv13.Profile()? }.cast()?;
+        let handler = webview2_com::ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, e| {
+            match (hr, e) {
+                (Ok(()), Some(e)) => unsafe {
+                    let mut id = windows::core::PWSTR::null();
+                    let _ = e.Id(&mut id);
+                    done(Ok(CoTaskMemPWSTR::from(id).to_string()));
+                },
+                (Err(err), _) => done(Err(err.message())),
+                _ => done(Err("no extension".into())),
+            }
+            Ok(())
+        }));
+        unsafe { p7.AddBrowserExtension(&HSTRING::from(folder), &handler) }
+    }
+
+    /// Turns an extension in this view's profile on or off, or removes it.
+    pub fn extension_set(&self, id: &str, enable: Option<bool>) -> Result<()> {
+        let wv13: ICoreWebView2_13 = self.webview.cast()?;
+        let p7: ICoreWebView2Profile7 = unsafe { wv13.Profile()? }.cast()?;
+        let want = id.to_string();
+        let handler = webview2_com::ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
+            if let (Ok(()), Some(list)) = (hr, list) {
+                let mut n = 0u32;
+                unsafe {
+                    let _ = list.Count(&mut n);
+                    for i in 0..n {
+                        let Ok(e) = list.GetValueAtIndex(i) else { continue };
+                        let mut id = windows::core::PWSTR::null();
+                        let _ = e.Id(&mut id);
+                        if CoTaskMemPWSTR::from(id).to_string() != want {
+                            continue;
+                        }
+                        match enable {
+                            Some(on) => {
+                                let _ = e.Enable(on, &webview2_com::BrowserExtensionEnableCompletedHandler::create(Box::new(|_| Ok(()))));
+                            }
+                            None => {
+                                let _ = e.Remove(&webview2_com::BrowserExtensionRemoveCompletedHandler::create(Box::new(|_| Ok(()))));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }));
+        unsafe { p7.GetBrowserExtensions(&handler) }
     }
 
     /// light | dark | anything else follows Windows. Applies to every view

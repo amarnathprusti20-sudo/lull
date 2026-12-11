@@ -456,3 +456,7 @@ body.top.compact #strip { height: 36px; }
 #pwcard .pill.strong, #bookmarks .pill.strong { background: var(--ink); color: var(--ground); border-color: var(--ink); }
 #pwcard .pill.quiet { border-color: transparent; background: transparent; color: var(--muted); padding: 5px 6px; }
 #pwcard .pill:hover, #bookmarks .pill:hover { filter: brightness(.96); }
+
+/* Extension buttons */
+.door.ext { font: 600 11px system-ui, sans-serif; }
+.door .exticon { width: 16px; height: 16px; object-fit: contain; }

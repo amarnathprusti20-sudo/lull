@@ -35,7 +35,7 @@ pub struct Popup {
 impl Popup {
     /// A window sized for a page of `size` (DIPs; 480 by 600 when the page
     /// gave none), centred on the screen the main window is on.
-    pub fn open(owner: HWND, size: Option<(u32, u32)>, page_id: ViewId, band_id: ViewId, request: NewWindowRequest) -> Result<Self> {
+    pub fn open(owner: HWND, size: Option<(u32, u32)>, page_id: ViewId, band_id: ViewId, request: Option<NewWindowRequest>, start: &str) -> Result<Self> {
         unsafe {
             let instance = GetModuleHandleW(None)?;
             let class = WNDCLASSW {
@@ -57,7 +57,7 @@ impl Popup {
             let x = work.left + ((work.right - work.left) - ww) / 2;
             let y = work.top + ((work.bottom - work.top) - wh) / 2;
 
-            let url = request.uri.clone();
+            let url = request.as_ref().map(|r| r.uri.clone()).unwrap_or_else(|| start.to_string());
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("LullPopup"),
@@ -82,7 +82,7 @@ impl Popup {
                 band_id,
                 page: None,
                 band: None,
-                request: Some(request),
+                request,
                 url,
                 title: String::new(),
                 private: None,

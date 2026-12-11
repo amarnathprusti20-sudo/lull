@@ -198,6 +198,22 @@ exported from that browser; Lull says so after an import. Windows Hello
 stands in for Touch ID. The sign-in watcher reads only a page's top
 document, not sign-ins inside frames.
 
+### Milestone 6 status
+
+Done and checked in a running Lull: extensions on WebView2's extension
+support, loaded into each store as its first page opens (with Settings ›
+Extensions in every space, on by default, also into spaces with their own
+sign-ins and other profiles; never private tabs). Add from a Chrome Web
+Store, Edge Add-ons or Firefox Add-ons link, a .crx/.zip/.xpi file or an
+unpacked folder; Firefox add-ons are converted (manifest rewritten, a
+browser.* shim, background scripts in a service worker for MV3). Each has a
+report (works, works with limits, won't work) and keys only other browsers
+read are taken out. The puzzle button lists them, pinned ones sit beside
+it, and a button opens the extension's popup in a small window. Settings
+turns each on or off, pins, opens its options, updates or reloads it, and
+removes it. Checked with local test extensions (a Chrome folder and a
+Firefox .xpi); the store downloads were not run in testing.
+
 Later: code signing (removes the SmartScreen warning), winget and Scoop
 packages, Linux backend.
 
