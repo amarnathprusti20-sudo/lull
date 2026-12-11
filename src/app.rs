@@ -45,6 +45,7 @@ const ICON_LINKS_JS: &str = "JSON.stringify([...document.querySelectorAll('link[
 
 /// Floating video, from Search's Float.swift (see src/page/float).
 const FLOAT_WATCH: &str = include_str!("page/float/float-watch.js");
+const FORMS: &str = include_str!("page/forms.js");
 const FLOAT_REAL: &str = include_str!("page/float/float-real.js");
 const FLOAT_ON: &str = include_str!("page/float/float-on.js");
 const FLOAT_OFF: &str = include_str!("page/float/float-off.js");
@@ -186,6 +187,13 @@ struct Tab {
     /// An icon from another site waiting for its page to load, to be
     /// checked against the page's own links then: (address, icon, page).
     icon_check: Option<(String, Vec<u8>, String)>,
+    /// The page has a sign-in Lull has accounts for: their names, for the
+    /// sign-in card. Gone with the next document.
+    pw_fill: Vec<String>,
+    /// A password just sent from this tab, waiting on Save, Not now or
+    /// Never here: (site, account, password, an update of a kept one).
+    /// In memory only.
+    pw_offer: Option<(String, String, String, bool)>,
     /// Reading mode was asked for and its script hasn't answered yet.
     reading: bool,
     /// A private tab: the number of its in-memory store, shared with the tabs
@@ -318,6 +326,8 @@ impl Tab {
             reader: false,
             picture: String::new(),
             icon_check: None,
+            pw_fill: Vec::new(),
+            pw_offer: None,
             reading: false,
             private: None,
             icon_inline: String::new(),
@@ -454,10 +464,34 @@ pub struct App {
     floater: Option<crate::floater::Floater>,
     /// Every space's tabs side by side over the page (Search's spread).
     spread: bool,
+    /// The profile's bookmarks, and whether their panel is open.
+    bookmarks: Vec<crate::bookmarks::Bookmark>,
+    bookmarks_open: bool,
+    /// A bookmark the panel opens on, to name it or file it.
+    bookmark_card: Option<String>,
+    /// The folder a new bookmark went into last (Search's lastFolder).
+    bookmark_folder: Option<String>,
+    /// Windows Hello asked, for Settings: (ticket, site, account, copy).
+    hello_waiting: Option<(u64, String, String, bool)>,
+    hello_ticket: u64,
+    /// Sync: who was seen in the folder at the last pass, when, and why not.
+    sync_others: Vec<String>,
+    sync_last: f64,
+    sync_problem: Option<String>,
 }
 
 /// Posted when live folders' feeds have been fetched.
 pub const WM_FEEDS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 8;
+/// An import finished on its thread (IMPORTS holds it).
+pub const WM_IMPORT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 10;
+
+pub struct Imported {
+    name: String,
+    found: crate::import::Found,
+    passwords: usize,
+}
+
+static IMPORTS: std::sync::Mutex<Vec<Imported>> = std::sync::Mutex::new(Vec::new());
 
 /// Feeds fetched off the window's thread: folder id and its posts.
 static FEEDS: std::sync::Mutex<Vec<(String, Vec<(String, String)>)>> = std::sync::Mutex::new(Vec::new());
@@ -540,6 +574,15 @@ impl App {
             splits: Vec::new(),
             floater: None,
             spread: false,
+            bookmarks: Vec::new(),
+            bookmarks_open: false,
+            bookmark_card: None,
+            bookmark_folder: None,
+            hello_waiting: None,
+            hello_ticket: 0,
+            sync_others: Vec::new(),
+            sync_last: 0.0,
+            sync_problem: None,
         };
         app.restore();
         app.refresh_feeds();
@@ -637,6 +680,8 @@ impl App {
         let id = self.space.clone();
         let fresh = self.prefs.start_fresh;
         self.load_row(&id, fresh);
+        self.bookmarks = crate::bookmarks::read(&self.profile);
+        self.sync_soon();
     }
 
     /// Whether a space is in the profile on screen.
@@ -1123,6 +1168,7 @@ impl App {
         pins::write_pins(&self.pins);
         self.session_dirty = true;
         self.ui_dirty = true;
+        self.sync_soon();
     }
 
     fn space_folders(&mut self) -> &mut Vec<PinFolder> {
@@ -1132,6 +1178,7 @@ impl App {
     fn save_folders(&mut self) {
         pins::write_folders(&self.folders);
         self.ui_dirty = true;
+        self.sync_soon();
     }
 
     /// Squares first, then rows; each in the order they were.
@@ -1407,6 +1454,7 @@ impl App {
         crate::profiles::write(&self.profiles);
         self.spaces.push(space);
         spaces::write(&self.spaces);
+        self.sync_soon();
         self.profile_go(&id);
         self.ui_dirty = true;
     }
@@ -1449,15 +1497,637 @@ impl App {
         pins::write_folders(&self.folders);
         self.spaces.retain(|s| !s.profile().eq_ignore_ascii_case(id));
         spaces::write(&self.spaces);
+        self.sync_soon();
         if let Some(store) = crate::profiles::store_name(id) {
             spaces::erase_later(&store);
         }
         let _ = std::fs::remove_file(crate::store::file(&crate::profiles::history_file(id)));
+        let _ = std::fs::remove_file(crate::store::file(&crate::bookmarks::file_of(id)));
         self.profiles.retain(|p| !p.id.eq_ignore_ascii_case(id));
         crate::profiles::write(&self.profiles);
         self.prefs.spaces_links_rules.retain(|r| gone.iter().all(|s| s.id != r.space));
         self.prefs.save();
         self.session_dirty = true;
+        self.ui_dirty = true;
+    }
+
+    // ---- passwords (after Search's Vault.swift and Forms.swift) --------------
+
+    /// The page's sign-in script: a sign-in box focused (offer the accounts
+    /// kept for the site) or a password sent (offer to keep it). The site is
+    /// always the tab's own address, never what the page says.
+    fn password_message(&mut self, id: ViewId, url: String, v: &Value) {
+        if !self.prefs.passwords_offer {
+            return;
+        }
+        let Some(site) = crate::vault::site_of(&url) else { return };
+        let Some(t) = self.tab(id) else { return };
+        let private = t.private.is_some();
+        if v["t"] == "pwFocus" {
+            let accounts: Vec<String> = crate::vault::accounts(&site).into_iter().map(|e| e.account).collect();
+            if let Some(t) = self.tab_mut(id) {
+                t.pw_fill = accounts;
+            }
+        } else {
+            let pass = v["pass"].as_str().unwrap_or("");
+            let user = v["user"].as_str().unwrap_or("").trim().chars().take(300).collect::<String>();
+            if pass.is_empty() || pass.len() > 2000 || private || crate::vault::never().contains(&site) {
+                return;
+            }
+            let kept = crate::vault::get(&site, &user);
+            if kept.as_deref() == Some(pass) {
+                return;
+            }
+            let changed = kept.is_some();
+            if let Some(t) = self.tab_mut(id) {
+                t.pw_offer = Some((site, user, pass.to_string(), changed));
+                t.pw_fill.clear();
+            }
+        }
+        self.ui_dirty = true;
+    }
+
+    fn password_answer(&mut self, t: &str, v: &Value) {
+        let id = self.active;
+        match t {
+            "pwFillGo" => {
+                let account = v["account"].as_str().unwrap_or("").to_string();
+                let Some(tab) = self.tab(id) else { return };
+                let Some(site) = crate::vault::site_of(&tab.url) else { return };
+                if !tab.pw_fill.contains(&account) {
+                    return;
+                }
+                if let Some(pass) = crate::vault::get(&site, &account) {
+                    let js = format!(
+                        "window.__lullForms && window.__lullForms.fill({}, {})",
+                        serde_json::to_string(&account).unwrap_or_default(),
+                        serde_json::to_string(&pass).unwrap_or_default()
+                    );
+                    if let Some(view) = self.page_view(id) {
+                        let _ = view.eval(&js, |_| {});
+                    }
+                    self.focus_page();
+                }
+                if let Some(tab) = self.tab_mut(id) {
+                    tab.pw_fill.clear();
+                }
+            }
+            "pwFillAway" => {
+                if let Some(tab) = self.tab_mut(id) {
+                    tab.pw_fill.clear();
+                }
+            }
+            _ => {
+                let Some(offer) = self.tab_mut(id).and_then(|tab| tab.pw_offer.take()) else { return };
+                let (site, user, pass, _) = offer;
+                match t {
+                    "pwKeep" => {
+                        crate::vault::save(&site, &user, &pass);
+                    }
+                    "pwNever" => {
+                        let mut never = crate::vault::never();
+                        if !never.contains(&site) {
+                            never.push(site);
+                            crate::vault::set_never(&never);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.ui_dirty = true;
+    }
+
+    /// Settings › Passwords: every kept site and account, never a secret.
+    fn push_passwords(&self) {
+        if let Some(s) = &self.settings {
+            let list = crate::vault::list();
+            s.post(&json!({"t": "passwords", "list": list, "never": crate::vault::never()}).to_string());
+        }
+    }
+
+    /// Settings asked to show or copy a password: Windows Hello first.
+    fn password_reveal(&mut self, v: &Value, copy: bool) {
+        let site = v["site"].as_str().unwrap_or("").to_string();
+        let account = v["account"].as_str().unwrap_or("").to_string();
+        let Some(owner) = self.settings.as_ref().map(|s| s.hwnd()) else { return };
+        self.hello_ticket += 1;
+        let ticket = self.hello_ticket;
+        self.hello_waiting = Some((ticket, site, account, copy));
+        crate::hello::ask(owner, "Lull wants to show a saved password", ticket);
+    }
+
+    pub fn hello_done(&mut self) {
+        let answers: Vec<(u64, bool)> = std::mem::take(&mut *crate::hello::ANSWERS.lock().unwrap());
+        for (ticket, ok) in answers {
+            let Some((want, site, account, copy)) = self.hello_waiting.clone() else { continue };
+            if want != ticket {
+                continue;
+            }
+            self.hello_waiting = None;
+            let Some(s) = &self.settings else { continue };
+            if !ok {
+                s.post(&json!({"t": "passwordShown", "site": site, "account": account, "refused": true}).to_string());
+                continue;
+            }
+            let pass = crate::vault::get(&site, &account).unwrap_or_default();
+            if copy {
+                crate::clip::set_text(s.hwnd(), &pass);
+                s.post(&json!({"t": "passwordShown", "site": site, "account": account, "copied": true}).to_string());
+            } else {
+                s.post(&json!({"t": "passwordShown", "site": site, "account": account, "password": pass}).to_string());
+            }
+        }
+    }
+
+    // ---- import (after Search's Import.swift) --------------------------------
+
+    fn push_import_sources(&self) {
+        if let Some(s) = &self.settings {
+            let sources = crate::import::sources();
+            s.post(&json!({"t": "importSources", "sources": sources}).to_string());
+        }
+    }
+
+    /// Reads another browser's things off the window's thread; passwords go
+    /// straight into the vault there, bookmarks and history come back to
+    /// import_done.
+    fn import_start(&mut self, v: &Value) {
+        let name = v["source"].as_str().unwrap_or("").to_string();
+        let profile = v["profile"].as_str().unwrap_or("").to_string();
+        let Some(source) = crate::import::sources().into_iter().find(|s| s.name == name) else { return };
+        if !source.profiles.iter().any(|(d, _)| *d == profile) {
+            return;
+        }
+        let want = crate::import::Want {
+            bookmarks: v["bookmarks"].as_bool().unwrap_or(false),
+            history: v["history"].as_bool().unwrap_or(false),
+            passwords: v["passwords"].as_bool().unwrap_or(false),
+        };
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let mut found = crate::import::read(&source, &profile, &want);
+            let kept = std::mem::take(&mut found.passwords).into_iter().filter(|(s, u, p)| crate::vault::save(s, u, p)).count();
+            IMPORTS.lock().unwrap().push(Imported { name: source.name.clone(), found, passwords: kept });
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(HWND(hwnd as *mut _)), WM_IMPORT, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    /// A bookmarks .html or a passwords .csv picked in Settings.
+    fn import_file(&mut self, kind: &str, v: &Value) {
+        let Some(owner) = self.settings.as_ref().map(|s| s.hwnd()) else { return };
+        let path = if cfg!(debug_assertions) && v["path"].is_string() {
+            v["path"].as_str().map(str::to_string)
+        } else if kind == "passwords" {
+            crate::window::pick_file(owner, "Choose a passwords file", "Passwords (*.csv)", "*.csv")
+        } else {
+            crate::window::pick_file(owner, "Choose a bookmarks file", "Bookmarks (*.html; *.htm)", "*.html;*.htm")
+        };
+        let Some(path) = path else { return };
+        let Ok(bytes) = std::fs::read(&path) else { return };
+        let text = String::from_utf8_lossy(&bytes);
+        let mut found = crate::import::Found::default();
+        let mut passwords = 0;
+        if kind == "passwords" {
+            passwords = crate::import::passwords_csv(&text).into_iter().filter(|(s, u, p)| crate::vault::save(s, u, p)).count();
+        } else {
+            found.bookmarks = crate::import::bookmarks_html(&text);
+        }
+        let name = std::path::Path::new(&path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Imported".into());
+        IMPORTS.lock().unwrap().push(Imported { name: if kind == "passwords" { name } else { "Imported".into() }, found, passwords });
+        self.import_done();
+    }
+
+    pub fn import_done(&mut self) {
+        let got: Vec<Imported> = std::mem::take(&mut *IMPORTS.lock().unwrap());
+        for im in got {
+            let mut bookmarks = 0;
+            if !im.found.bookmarks.is_empty() {
+                // Into an empty list as they are; else into a folder named
+                // for where they came from, joining what came before.
+                if self.bookmarks.is_empty() {
+                    bookmarks = crate::bookmarks::sites(&im.found.bookmarks).len();
+                    self.bookmarks = im.found.bookmarks;
+                } else {
+                    bookmarks = crate::bookmarks::merge(&mut self.bookmarks, vec![crate::bookmarks::Bookmark::folder(&im.name, im.found.bookmarks)]);
+                }
+                self.save_bookmarks();
+            }
+            let history = if im.found.history.is_empty() { 0 } else { self.history.import(im.found.history) };
+            if history > 0 {
+                self.history.save();
+            }
+            if let Some(s) = &self.settings {
+                s.post(&json!({"t": "imported", "name": im.name, "bookmarks": bookmarks, "history": history, "passwords": im.passwords, "sealed": im.found.sealed}).to_string());
+            }
+            self.push_passwords();
+        }
+    }
+
+    // ---- sync (after Search's Sync.swift) --------------------------------------
+
+    /// A pass a moment from now; anything else that changes meanwhile joins it.
+    fn sync_soon(&self) {
+        if !self.prefs.sync_folder.is_empty() {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(self.hwnd), crate::window::TIMER_SYNC, 2000, None);
+            }
+        }
+    }
+
+    /// This device's id in the folder: made once, kept beside the settings.
+    fn sync_device() -> String {
+        let file = crate::store::file("sync-device.json");
+        let kept: Option<Value> = crate::store::read_json(&file);
+        if let Some(d) = kept.as_ref().and_then(|v| v["device"].as_str()).filter(|d| !d.is_empty()) {
+            return d.to_string();
+        }
+        let made = spaces::new_id();
+        crate::store::write_json(&file, &json!({"device": made}));
+        made
+    }
+
+    /// ("profile-<id>", id) for every profile, Personal always.
+    fn sync_scopes(&self) -> Vec<(String, String)> {
+        let mut ids: Vec<String> = self.profiles.iter().map(|p| p.id.to_ascii_uppercase()).collect();
+        if !ids.iter().any(|i| crate::profiles::is_personal(i)) {
+            ids.insert(0, crate::profiles::PERSONAL_ID.to_string());
+        }
+        ids.into_iter().map(|id| (format!("profile-{id}"), id)).collect()
+    }
+
+    /// Turned on (or to another folder): always as a device joining, what it
+    /// agreed before forgotten. Off: this device's files leave the folder;
+    /// what is in Lull stays as it is.
+    fn sync_turned(&mut self, on: bool) {
+        let mut scopes: Vec<String> = vec!["app".into()];
+        scopes.extend(self.sync_scopes().into_iter().map(|s| s.0));
+        if !on && !self.prefs.sync_folder.is_empty() {
+            let root = std::path::Path::new(&self.prefs.sync_folder).join(crate::sync::INSIDE);
+            let device = Self::sync_device();
+            for s in &scopes {
+                let _ = std::fs::remove_file(root.join(s).join(format!("{device}.json")));
+            }
+            self.prefs.sync_folder.clear();
+            self.prefs.save();
+        }
+        for s in &scopes {
+            let _ = std::fs::remove_file(crate::sync::state_file(s));
+        }
+        self.sync_others.clear();
+        self.sync_last = 0.0;
+        self.sync_problem = None;
+        if on {
+            self.sync_pass();
+        }
+    }
+
+    pub fn sync_pass(&mut self) {
+        if self.prefs.sync_folder.is_empty() {
+            return;
+        }
+        let folder = std::path::PathBuf::from(&self.prefs.sync_folder);
+        // A folder not there (a drive not plugged in, OneDrive not running)
+        // is no reason to think everything was deleted: nothing happens.
+        if !folder.is_dir() {
+            self.sync_problem = Some("The folder isn't there".into());
+            return;
+        }
+        let root = folder.join(crate::sync::INSIDE);
+        let device = Self::sync_device();
+        let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into());
+        let mut seen: Vec<String> = Vec::new();
+        let mut failed = false;
+
+        // Settings.
+        let prefs = serde_json::to_value(&self.prefs).unwrap_or(Value::Null);
+        let current: crate::sync::Live = crate::sync::SETTINGS
+            .iter()
+            .filter_map(|k| prefs.get(*k).map(|v| (format!("set:{k}"), crate::sync::text(v))))
+            .collect();
+        match crate::sync::run(&root, "app", &device, &name, &current) {
+            Some((live, names)) => {
+                seen.extend(names);
+                let mut changed = false;
+                for k in crate::sync::SETTINGS {
+                    if let Some(v) = live.get(&format!("set:{k}")).and_then(|t| crate::sync::value(t)) {
+                        if prefs.get(*k) != Some(&v) && self.prefs.set(k, v) {
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    self.prefs.save();
+                    self.shield_changed();
+                    self.push_prefs_to_settings();
+                    self.ui_dirty = true;
+                }
+            }
+            None => failed = true,
+        }
+
+        // Each profile's spaces, pins and bookmarks.
+        for (scope, pid) in self.sync_scopes() {
+            let mine: Vec<Space> = self.spaces.iter().filter(|s| s.profile().eq_ignore_ascii_case(&pid)).cloned().collect();
+            let ids: Vec<String> = mine.iter().map(|s| s.id.clone()).collect();
+            let base = crate::sync::read_base(&scope).map(|b| crate::sync::live(&b)).unwrap_or_default();
+            let mut current = crate::sync::Live::new();
+            crate::sync::space_items(&mine, &base, &mut current);
+            let pins_here: std::collections::BTreeMap<String, Vec<PinDef>> =
+                self.pins.iter().filter(|(k, _)| ids.contains(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+            crate::sync::pin_items(&pins_here, &base, &mut current);
+            let folders_here: std::collections::BTreeMap<String, Vec<PinFolder>> =
+                self.folders.iter().filter(|(k, _)| ids.contains(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+            crate::sync::folder_items(&folders_here, &mut current);
+            let marks = if pid.eq_ignore_ascii_case(&self.profile) { self.bookmarks.clone() } else { crate::bookmarks::read(&pid) };
+            crate::sync::bookmark_items(&marks, &mut current);
+            let Some((live, names)) = crate::sync::run(&root, &scope, &device, &name, &current) else {
+                failed = true;
+                continue;
+            };
+            seen.extend(names);
+            self.sync_apply(&pid, &live, &mine, &marks);
+        }
+        seen.sort();
+        seen.dedup();
+        self.sync_others = seen;
+        self.sync_problem = failed.then(|| "Lull couldn't write to the folder".to_string());
+        self.sync_last = crate::sync::now();
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(self.hwnd), crate::window::TIMER_SYNC, 30_000, None);
+        }
+    }
+
+    /// What the merged items say, made true here for one profile.
+    fn sync_apply(&mut self, pid: &str, live: &crate::sync::Live, mine: &[Space], marks: &[crate::bookmarks::Bookmark]) {
+        // Bookmarks.
+        let new_marks = crate::sync::apply_bookmarks(live);
+        if new_marks != marks {
+            if pid.eq_ignore_ascii_case(&self.profile) {
+                self.bookmarks = new_marks.clone();
+                self.ui_dirty = true;
+            }
+            crate::bookmarks::write(pid, &new_marks);
+        }
+        // Spaces: their looks and order; new ones made, gone ones deleted
+        // (never the one on screen, nor the profile's home).
+        let home = self.profiles.iter().find(|p| p.id.eq_ignore_ascii_case(pid)).map(|p| p.home.clone()).unwrap_or_else(|| spaces::FIRST_ID.to_string());
+        let mut next = crate::sync::apply_spaces(live, mine, pid, &home);
+        let gone: Vec<String> = mine
+            .iter()
+            .filter(|s| !next.iter().any(|n| n.id.eq_ignore_ascii_case(&s.id)))
+            .filter(|s| s.id != self.space && !s.id.eq_ignore_ascii_case(&home))
+            .map(|s| s.id.clone())
+            .collect();
+        for id in &gone {
+            self.delete_space(id);
+        }
+        // The one on screen stays even if deleted elsewhere: it goes when left.
+        if !next.iter().any(|n| n.id == self.space) {
+            if let Some(cur) = mine.iter().find(|s| s.id == self.space) {
+                next.push(cur.clone());
+            }
+        }
+        // Ids as this device spells them.
+        for n in next.iter_mut() {
+            if let Some(m) = mine.iter().find(|m| m.id.eq_ignore_ascii_case(&n.id)) {
+                n.id = m.id.clone();
+            }
+        }
+        let now_mine: Vec<Space> = self.spaces.iter().filter(|s| s.profile().eq_ignore_ascii_case(pid)).cloned().collect();
+        if next != now_mine {
+            // The profile's spaces in the merged order, where its first one was.
+            let at = self.spaces.iter().position(|s| s.profile().eq_ignore_ascii_case(pid)).unwrap_or(self.spaces.len());
+            self.spaces.retain(|s| !s.profile().eq_ignore_ascii_case(pid));
+            let at = at.min(self.spaces.len());
+            for (k, s) in next.into_iter().enumerate() {
+                self.spaces.insert(at + k, s);
+            }
+            spaces::write(&self.spaces);
+            self.ui_dirty = true;
+        }
+        // Pins and pin folders, each space's.
+        let ids: Vec<String> = self.spaces.iter().filter(|s| s.profile().eq_ignore_ascii_case(pid)).map(|s| s.id.clone()).collect();
+        let known: Vec<PinDef> = self.pins.values().flatten().cloned().collect();
+        let mut pins_changed = false;
+        let mut folders_changed = false;
+        for id in &ids {
+            let local = self.pins.get(id).cloned().unwrap_or_default();
+            let mut defs = crate::sync::apply_pins(live, id, &local, &known);
+            for d in defs.iter_mut() {
+                if let Some(m) = known.iter().find(|m| m.id.eq_ignore_ascii_case(&d.id)) {
+                    d.id = m.id.clone();
+                }
+            }
+            if defs != local {
+                pins_changed = true;
+                if defs.is_empty() {
+                    self.pins.remove(id);
+                } else {
+                    self.pins.insert(id.clone(), defs.clone());
+                }
+                if *id == self.space {
+                    self.sync_screen_pins(&defs);
+                }
+            }
+            let local_f = self.folders.get(id).cloned().unwrap_or_default();
+            let mut fs = crate::sync::apply_folders(live, id, &local_f);
+            for f in fs.iter_mut() {
+                if let Some(m) = local_f.iter().find(|m| m.id.eq_ignore_ascii_case(&f.id)) {
+                    f.id = m.id.clone();
+                }
+            }
+            if fs != local_f {
+                folders_changed = true;
+                if fs.is_empty() {
+                    self.folders.remove(id);
+                } else {
+                    self.folders.insert(id.clone(), fs);
+                }
+            }
+        }
+        if pins_changed {
+            pins::write_pins(&self.pins);
+            self.session_dirty = true;
+            self.ui_dirty = true;
+        }
+        if folders_changed {
+            pins::write_folders(&self.folders);
+            self.ui_dirty = true;
+        }
+    }
+
+    /// The space on screen's pinned tabs made to match synced pins: a pin
+    /// changed elsewhere changes here, a new one comes as a tab not yet
+    /// loaded, and one unpinned elsewhere stays here as an ordinary tab.
+    fn sync_screen_pins(&mut self, defs: &[PinDef]) {
+        for t in self.tabs.iter_mut() {
+            let Some(p) = t.pin.as_ref() else { continue };
+            t.pin = defs.iter().find(|d| d.id.eq_ignore_ascii_case(&p.id)).cloned();
+        }
+        for d in defs {
+            if self.tabs.iter().any(|t| t.pin.as_ref().is_some_and(|p| p.id.eq_ignore_ascii_case(&d.id))) {
+                continue;
+            }
+            let id = self.new_id();
+            let mut t = Tab::new(id, &d.home);
+            t.recorded = d.home.clone();
+            t.title = d.name.clone().unwrap_or_else(|| d.title.clone());
+            t.pin = Some(d.clone());
+            self.tabs.push(t);
+        }
+        let rank = |t: &Tab| match &t.pin {
+            Some(p) => (if p.row() { 1 } else { 0 }, defs.iter().position(|d| d.id.eq_ignore_ascii_case(&p.id)).unwrap_or(0)),
+            None => (2, 0),
+        };
+        // A stable sort: the other tabs keep their order after the pins.
+        self.tabs.sort_by_key(rank);
+    }
+
+    // ---- bookmarks (after Search's Bookmarks.swift) ------------------------
+
+    fn save_bookmarks(&mut self) {
+        crate::bookmarks::write(&self.profile, &self.bookmarks);
+        self.ui_dirty = true;
+        self.sync_soon();
+    }
+
+    /// Search's Add This Page: kept at once with the page's title, into the
+    /// folder used last; the panel then opens on it to rename or file it.
+    /// A page kept already opens its bookmark. Never a private tab's.
+    fn bookmark_tab(&mut self, id: ViewId) {
+        let Some(t) = self.tab(id) else { return };
+        if t.private.is_some() || t.blank() || !(t.url.starts_with("http") || t.url.starts_with("file:")) {
+            return;
+        }
+        let (url, title) = (t.url.clone(), t.shown_title());
+        let kept = crate::bookmarks::for_url(&self.bookmarks, &url).map(|b| b.id.clone());
+        let bid = match kept {
+            Some(k) => k,
+            None => {
+                let b = crate::bookmarks::Bookmark::site(&title, &url);
+                let bid = b.id.clone();
+                self.bookmarks.push(b);
+                if let Some(f) = self.bookmark_folder.clone() {
+                    crate::bookmarks::move_to(&mut self.bookmarks, &bid, Some(&f), None);
+                }
+                self.save_bookmarks();
+                bid
+            }
+        };
+        self.bookmark_card = Some(bid);
+        self.bookmarks_open = true;
+        self.ui_dirty = true;
+    }
+
+    fn bookmark_message(&mut self, t: &str, v: &Value) {
+        use crate::bookmarks as bm;
+        let id = v["id"].as_str().unwrap_or("").to_string();
+        match t {
+            "bookmarks" => {
+                self.bookmarks_open = v["on"].as_bool().unwrap_or(!self.bookmarks_open);
+                if !self.bookmarks_open {
+                    self.bookmark_card = None;
+                }
+            }
+            "bmOpen" => {
+                if let Some(url) = bm::find(&self.bookmarks, &id).and_then(|b| b.url.clone()) {
+                    let how = v["how"].as_str().unwrap_or("here").to_string();
+                    self.bookmarks_open = false;
+                    self.bookmark_card = None;
+                    self.open(&url, &how, false);
+                }
+            }
+            "bmOpenAll" => {
+                let urls: Vec<String> = bm::find(&self.bookmarks, &id).and_then(|b| b.children.as_deref()).map(|k| bm::sites(k).iter().filter_map(|b| b.url.clone()).collect()).unwrap_or_default();
+                self.bookmarks_open = false;
+                for u in urls {
+                    let nid = self.add_tab(&u, None, false);
+                    let _ = nid;
+                }
+            }
+            "bmTab" => {
+                if let Some(tab) = v["tab"].as_u64() {
+                    self.bookmark_tab(tab as ViewId);
+                }
+            }
+            "bmAdd" => {
+                // From the panel: an address typed in, before visiting it.
+                let url = v["url"].as_str().unwrap_or("").trim().to_string();
+                let Some(url) = address::url_from(&url) else { return };
+                if bm::for_url(&self.bookmarks, &url).is_none() {
+                    let b = bm::Bookmark::site(v["title"].as_str().unwrap_or(""), &url);
+                    let bid = b.id.clone();
+                    self.bookmarks.push(b);
+                    if let Some(f) = v["into"].as_str() {
+                        bm::move_to(&mut self.bookmarks, &bid, Some(f), None);
+                    }
+                    self.save_bookmarks();
+                }
+            }
+            "bmEdit" => {
+                if let Some(b) = bm::find_mut(&mut self.bookmarks, &id) {
+                    if let Some(title) = v["title"].as_str() {
+                        // A site's name may be emptied (shown by its address); a folder keeps one.
+                        if !(b.is_folder() && title.trim().is_empty()) {
+                            b.title = title.trim().chars().take(300).collect();
+                        }
+                    }
+                    if let Some(url) = v["url"].as_str().and_then(address::url_from) {
+                        if !b.is_folder() {
+                            b.url = Some(url);
+                        }
+                    }
+                }
+                if let Some(into) = v.get("into") {
+                    let into = into.as_str().map(str::to_string);
+                    if bm::move_to(&mut self.bookmarks, &id, into.as_deref(), None) {
+                        self.bookmark_folder = into;
+                    }
+                }
+                self.save_bookmarks();
+            }
+            "bmMove" => {
+                let into = v["into"].as_str().map(str::to_string);
+                let index = v["index"].as_u64().map(|i| i as usize);
+                if bm::move_to(&mut self.bookmarks, &id, into.as_deref(), index) {
+                    self.save_bookmarks();
+                }
+            }
+            "bmDelete" => {
+                if bm::detach(&mut self.bookmarks, &id).is_some() {
+                    if self.bookmark_card.as_deref() == Some(id.as_str()) {
+                        self.bookmark_card = None;
+                    }
+                    if self.bookmark_folder.as_deref() == Some(id.as_str()) {
+                        self.bookmark_folder = None;
+                    }
+                    self.save_bookmarks();
+                }
+            }
+            "bmFolder" => {
+                let name = v["name"].as_str().unwrap_or("").trim().chars().take(120).collect::<String>();
+                if name.is_empty() {
+                    return;
+                }
+                let f = bm::Bookmark::folder(&name, Vec::new());
+                let fid = f.id.clone();
+                self.bookmarks.push(f);
+                if let Some(into) = v["into"].as_str() {
+                    bm::move_to(&mut self.bookmarks, &fid, Some(into), None);
+                }
+                // A bookmark being filed goes straight into the folder made for it.
+                if let Some(card) = v["card"].as_str() {
+                    if bm::move_to(&mut self.bookmarks, card, Some(&fid), None) {
+                        self.bookmark_folder = Some(fid.clone());
+                    }
+                }
+                self.save_bookmarks();
+            }
+            _ => {}
+        }
         self.ui_dirty = true;
     }
 
@@ -1623,6 +2293,9 @@ impl App {
             self.history = history::History::load_from(&crate::profiles::history_file(&to_profile));
             self.profile_last.insert(self.profile.to_ascii_uppercase(), left.clone());
             self.profile = to_profile;
+            self.bookmarks = crate::bookmarks::read(&self.profile);
+            self.bookmark_folder = None;
+            self.bookmark_card = None;
         }
         self.parked.insert(left, row);
         if let Some(p) = self.parked.remove(id) {
@@ -1674,6 +2347,7 @@ impl App {
         }
         self.spaces.push(made);
         spaces::write(&self.spaces);
+        self.sync_soon();
         self.switch_space(&id);
     }
 
@@ -1720,6 +2394,7 @@ impl App {
             }
         }
         spaces::write(&self.spaces);
+        self.sync_soon();
         self.ui_dirty = true;
     }
 
@@ -1743,6 +2418,7 @@ impl App {
         }
         self.spaces.retain(|s| s.id != *id);
         spaces::write(&self.spaces);
+        self.sync_soon();
         if self.pins.remove(id).is_some() {
             pins::write_pins(&self.pins);
         }
@@ -2666,7 +3342,9 @@ impl App {
             match &e {
                 ViewEvent::Message(json) => {
                     if let Ok(v) = serde_json::from_str::<Value>(json) {
-                        if v["t"] == "pressed" {
+                        if v["t"] == "pwFocus" || v["t"] == "pwSubmit" {
+                            self.password_message(id, url.clone(), &v);
+                        } else if v["t"] == "pressed" {
                             if let Some(h) = v["h"].as_str().filter(|h| h.len() < 8192) {
                                 self.pressed_link = Some((id, h.to_string()));
                             }
@@ -2692,6 +3370,12 @@ impl App {
                 ViewEvent::DocStart => {
                     if let (Some(js), Some(v)) = (crate::shield::custom_cosmetics(url), self.page_view(id)) {
                         let _ = v.eval(&js, |_| {});
+                    }
+                    if let Some(t) = self.tab_mut(id) {
+                        if !t.pw_fill.is_empty() {
+                            t.pw_fill.clear();
+                            self.ui_dirty = true;
+                        }
                     }
                     // A new document ends the pointing begun on the last one.
                     if self.picking == Some(id) {
@@ -2930,7 +3614,7 @@ impl App {
     /// What every new document runs first: the blocker's sheet and scripts,
     /// then the pointing mode and the site's hidden things.
     fn page_script(&self) -> String {
-        format!("{}\n{}\n{}", crate::shield::page_script(), self.curtain.page_script(&Default::default()), FLOAT_WATCH)
+        format!("{}\n{}\n{}\n{}", crate::shield::page_script(), self.curtain.page_script(&Default::default()), FLOAT_WATCH, if self.prefs.passwords_offer { FORMS } else { "" })
     }
 
     /// The page script again, into every page, for their next documents.
@@ -3390,6 +4074,15 @@ impl App {
             }
             Command::UndoHide => self.undo_hiding(),
             Command::NewPrivateTab => self.new_private_tab(),
+            Command::Bookmark => {
+                if let Some(id) = self.active_tab().map(|t| t.id) {
+                    self.bookmark_tab(id);
+                }
+            }
+            Command::Bookmarks => {
+                self.bookmarks_open = !self.bookmarks_open;
+                self.bookmark_card = None;
+            }
             Command::SplitView => self.split_key(),
             Command::Space(n) => {
                 let shown: Vec<String> = self.spaces.iter().filter(|s| self.in_profile(s)).map(|s| s.id.clone()).collect();
@@ -3825,6 +4518,57 @@ impl App {
                     }
                 }
                 "filtersUpdate" => self.filters_start(true),
+                "passwords" => self.push_passwords(),
+                "passwordShow" => self.password_reveal(&v, false),
+                "passwordCopy" => self.password_reveal(&v, true),
+                "passwordDelete" => {
+                    crate::vault::delete(v["site"].as_str().unwrap_or(""), v["account"].as_str().unwrap_or(""));
+                    self.push_passwords();
+                }
+                "passwordAdd" => {
+                    let site = v["site"].as_str().and_then(|s| address::url_from(s)).and_then(|u| crate::vault::site_of(&u));
+                    if let (Some(site), Some(pass)) = (site, v["password"].as_str()) {
+                        crate::vault::save(&site, v["account"].as_str().unwrap_or("").trim(), pass);
+                    }
+                    self.push_passwords();
+                }
+                "neverRemove" => {
+                    let site = v["site"].as_str().unwrap_or("");
+                    let never: Vec<String> = crate::vault::never().into_iter().filter(|s| s != site).collect();
+                    crate::vault::set_never(&never);
+                    self.push_passwords();
+                }
+                "importSources" => self.push_import_sources(),
+                "syncOn" => {
+                    let owner = self.settings.as_ref().map(|s| s.hwnd()).unwrap_or(self.hwnd);
+                    let path = if cfg!(debug_assertions) && v["path"].is_string() {
+                        v["path"].as_str().map(str::to_string)
+                    } else {
+                        crate::window::pick_folder(owner, "Choose a folder your computers share, in OneDrive or Dropbox for example")
+                    };
+                    if let Some(path) = path {
+                        if !self.prefs.sync_folder.is_empty() {
+                            self.sync_turned(false);
+                        }
+                        self.prefs.sync_folder = path;
+                        self.prefs.save();
+                        self.sync_turned(true);
+                    }
+                    self.push_prefs_to_settings();
+                }
+                "syncOff" => {
+                    self.sync_turned(false);
+                    self.push_prefs_to_settings();
+                }
+                "syncNow" => {
+                    self.sync_pass();
+                    self.push_prefs_to_settings();
+                }
+                "import" => self.import_start(&v),
+                "importFile" => {
+                    let kind = v["kind"].as_str().unwrap_or("bookmarks").to_string();
+                    self.import_file(&kind, &v);
+                }
                 "profileNew" | "profileRename" | "profileDelete" => {
                     let id = v["id"].as_str().unwrap_or("").to_string();
                     let name = v["name"].as_str().unwrap_or("").to_string();
@@ -3841,6 +4585,12 @@ impl App {
                     if self.prefs.set(key, v["value"].clone()) {
                         for gone in lists_before.iter().filter(|l| !self.prefs.shield_lists.contains(l)) {
                             crate::shield::custom::forget(gone);
+                        }
+                        if key == "passwords.offer" {
+                            self.rescript();
+                        }
+                        if crate::sync::SETTINGS.contains(&key) {
+                            self.sync_soon();
                         }
                         if matches!(key, "shield" | "shield.custom" | "shield.myFilters" | "shield.lists") {
                             self.filters_start(false);
@@ -3943,7 +4693,26 @@ impl App {
                 }
             }
             "suggest" => {
-                let items = self.history.suggest(text, 3);
+                // Kept bookmarks first, then history, each address once.
+                let mut items: Vec<history::Suggestion> = Vec::new();
+                let typed = text.trim().to_lowercase();
+                if !typed.is_empty() {
+                    for b in crate::bookmarks::sites(&self.bookmarks) {
+                        let url = b.url.clone().unwrap_or_default();
+                        let key = history::key_of(&url);
+                        if key.starts_with(&typed) || key.split(['.', '/']).any(|p| p.starts_with(&typed)) || b.title.to_lowercase().split_whitespace().any(|w| w.starts_with(&typed)) {
+                            items.push(history::Suggestion { title: b.title.clone(), url, key });
+                            if items.len() == 2 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                for h in self.history.suggest(text, 3) {
+                    if items.len() < 4 && !items.iter().any(|i| i.key == h.key) {
+                        items.push(h);
+                    }
+                }
                 let completion = History::completion(text.trim(), &items);
                 let search = address::url_from(text).is_none() && address::file_url(text).is_none();
                 self.post_ui(json!({
@@ -3990,6 +4759,8 @@ impl App {
                     self.profile_delete(id);
                 }
             }
+            "pwFillGo" | "pwKeep" | "pwDrop" | "pwNever" | "pwFillAway" => self.password_answer(t, &v),
+            "bookmarks" | "bmOpen" | "bmOpenAll" | "bmTab" | "bmAdd" | "bmEdit" | "bmMove" | "bmDelete" | "bmFolder" => self.bookmark_message(t, &v),
             "spread" => {
                 self.spread = v["on"].as_bool().unwrap_or(!self.spread);
                 if self.spread {
@@ -4131,6 +4902,7 @@ impl App {
                             }
                         }
                         spaces::write(&self.spaces);
+        self.sync_soon();
                         self.ui_dirty = true;
                     }
                 }
@@ -4339,7 +5111,8 @@ impl App {
             let pname = |id: &str| self.profiles.iter().find(|p| p.id.eq_ignore_ascii_case(id)).map(|p| p.name.clone()).unwrap_or_default();
             let spaces: Vec<Value> = self.spaces.iter().map(|s| json!({"id": s.id, "name": if several { format!("{} › {}", pname(&s.profile()), s.name) } else { s.name.clone() }})).collect();
             let profiles: Vec<Value> = self.profiles.iter().map(|p| json!({"id": p.id, "name": p.name, "personal": p.is_personal(), "current": p.id.eq_ignore_ascii_case(&self.profile)})).collect();
-            s.post(&json!({"t": "prefs", "prefs": self.prefs, "engines": engines, "filters": self.filters, "spaces": spaces, "profiles": profiles}).to_string());
+            let sync = json!({"others": self.sync_others, "last": self.sync_last, "problem": self.sync_problem});
+            s.post(&json!({"t": "prefs", "prefs": self.prefs, "engines": engines, "filters": self.filters, "spaces": spaces, "profiles": profiles, "sync": sync}).to_string());
         }
     }
 
@@ -4409,6 +5182,11 @@ impl App {
             "t": "state",
             "tabs": tabs,
             "spread": if self.spread { self.spread_state() } else { Value::Null },
+            "bookmarked": active.map(|t| crate::bookmarks::for_url(&self.bookmarks, &t.url).is_some()).unwrap_or(false),
+            "bookmarks": if self.bookmarks_open { json!(self.bookmarks) } else { Value::Null },
+            "bookmarkCard": self.bookmark_card,
+            "pwFill": active.filter(|t| !t.pw_fill.is_empty()).map(|t| json!({"host": crate::vault::site_of(&t.url).map(|s| s.split_once("://").map(|x| x.1.to_string()).unwrap_or(s)), "accounts": t.pw_fill})),
+            "pwOffer": active.and_then(|t| t.pw_offer.as_ref()).map(|(site, user, _, changed)| json!({"host": site.split_once("://").map(|x| x.1).unwrap_or(site), "user": user, "changed": changed})),
             "active": self.active,
             "back": active.map(|t| t.can_back()).unwrap_or(false),
             "forward": active.map(|t| t.can_forward()).unwrap_or(false),

@@ -144,6 +144,40 @@ impl History {
         self.dirty = true;
     }
 
+    /// Visits brought in from another browser: a page known here keeps the
+    /// higher count and the later visit. Returns how many pages were new.
+    pub fn import(&mut self, visits: Vec<Visit>) -> usize {
+        let mut added = 0;
+        for v in visits {
+            if !Self::recordable(&v.url) {
+                continue;
+            }
+            let key = key_of(&v.url);
+            match self.index.get(&key) {
+                Some(&i) => {
+                    let mine = &mut self.visits[i];
+                    mine.count = mine.count.max(v.count);
+                    if v.last > mine.last {
+                        mine.last = v.last;
+                    }
+                    if mine.title.is_empty() {
+                        mine.title = v.title;
+                    }
+                }
+                None => {
+                    self.index.insert(key, self.visits.len());
+                    self.visits.push(v);
+                    added += 1;
+                }
+            }
+        }
+        if self.visits.len() > MOST {
+            self.prune();
+        }
+        self.dirty = true;
+        added
+    }
+
     /// The title last seen for `url`'s page, if it was ever visited.
     pub fn title_of(&self, url: &str) -> Option<&str> {
         let v = &self.visits[*self.index.get(&key_of(url))?];

@@ -15,6 +15,9 @@ Ported so far:
   pins.json, pin-folders.json, profiles.json)
 - Space colours, gradients and wash strengths (the OKLab colour maths)
 - Send links to a space (link routes), glances at pins and folder peeks
+- Bookmarks and their file format (bookmarks.json), the password vault, the
+  sign-in watcher and fill (src/page/forms.js, from Forms.swift), importing
+  from other browsers, and sync through a folder (Sync.swift, SyncMerge.swift)
 
 ----------------------------------------------------------------------------
 

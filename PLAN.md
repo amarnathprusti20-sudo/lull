@@ -155,7 +155,7 @@ commit, tag.
 | 4 | Core Search features | Spaces (with Search's extras), pins, folders, tab groups, Ctrl+K, split view, reader, floating video (Lull's own window), element hiding, private tabs |
 | 5 | Data | Import from other browsers, folder sync, passwords |
 | 6 | Extensions | Unpacked loading plus the converter and its report, for Chrome and Firefox extensions |
-| 7 | Release | ARM64 build, installer, auto update, GitHub Actions, README, licences |
+| 7 | Release | Installer, auto update, GitHub Actions, README, licences (ARM64 later, the user's choice of 2026-12-11) |
 
 ### Milestone 4 status
 
@@ -177,6 +177,26 @@ Differences from Search, for Windows: only links pages open in new tabs
 are sent to a space (Lull is not yet the system's browser, so there are
 no links from other apps); a glance's picture is taken while the page is
 on screen, as WebView2 does not draw hidden pages.
+
+### Milestone 5 status
+
+Done and checked in a running Lull: bookmarks in Search's bookmarks.json
+(per profile), Ctrl+Shift+B keeps the page with a card to name and file it,
+Ctrl+Shift+O opens the bookmarks list (folders, search, drag to move, open
+all), and bookmarks lead the address field's suggestions. Import from
+Chrome, Edge, Brave, Opera, Vivaldi, Arc and Firefox (bookmarks, history,
+passwords) read from copies of their files, and from a bookmarks .html or a
+passwords .csv. Passwords: Lull's own vault in Windows Credential Manager,
+an offer to save one sent from a page (Save, Not now, Never here), a card
+to fill one in, and Settings › Passwords, where one is shown or copied only
+after Windows Hello. Sync through a folder in Search's format (settings,
+spaces, pins, pin folders, bookmarks), checked against a Search-format file.
+
+Differences from Search, for Windows: Chrome and Edge lock saved passwords
+to themselves since 2024 ("app-bound"), so theirs come in through a .csv
+exported from that browser; Lull says so after an import. Windows Hello
+stands in for Touch ID. The sign-in watcher reads only a page's top
+document, not sign-ins inside frames.
 
 Later: code signing (removes the SmartScreen warning), winget and Scoop
 packages, Linux backend.

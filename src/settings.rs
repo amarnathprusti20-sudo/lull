@@ -103,6 +103,10 @@ impl SettingsWindow {
         }
     }
 
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
     pub fn post(&self, json: &str) {
         if let Some(v) = &self.view {
             let _ = v.post_json(json);

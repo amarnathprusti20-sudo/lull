@@ -235,6 +235,114 @@ function routes() {
   return rows;
 }
 
+const PW = { list: [], never: [], shown: {}, timers: {}, filter: '', adding: null };
+let SYNC = {};
+
+/// Settings › Sync: a folder your computers share (OneDrive, Dropbox, a
+/// network drive), in the Mac version's own format, so Macs can join too.
+function syncing() {
+  const on = !!P['sync.folder'];
+  const rows = [item('Sync through a folder', on ? P['sync.folder'] : 'Spaces, pins, bookmarks and a few settings, through a folder your computers share, such as one in OneDrive or Dropbox. Never history, passwords or sign-ins',
+    on ? pill('Turn Off', () => post({ t: 'syncOff' })) : pill('Choose Folder…', () => post({ t: 'syncOn' })))];
+  if (on) {
+    const box = el('div'); box.style.display = 'flex'; box.style.gap = '8px';
+    box.append(pill('Sync Now', () => post({ t: 'syncNow' })), pill('Another Folder…', () => post({ t: 'syncOn' })));
+    let detail = SYNC.problem || (SYNC.last ? `Last synced ${new Date(SYNC.last * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : 'Not synced yet');
+    if (!SYNC.problem && SYNC.others && SYNC.others.length) detail += ` · with ${SYNC.others.join(', ')}`;
+    rows.push(item(detail, 'Turn it on with the same folder in Lull on each computer', box, { sub: true }));
+  }
+  return rows;
+}
+const IM = { sources: [], pick: null, profile: null, what: { bookmarks: true, history: true, passwords: true }, busy: false, note: '' };
+
+/// Settings › Import: another browser on this PC, or a file it exported.
+function importing() {
+  const rows = [];
+  if (!IM.sources.length) {
+    rows.push(item('From another browser', 'No other browser found on this PC. You can still bring in files below', null));
+  } else {
+    const src = IM.sources.find(s => s.name === IM.pick) || IM.sources[0];
+    const box = el('div'); box.style.display = 'flex'; box.style.gap = '8px'; box.style.alignItems = 'center'; box.style.flexWrap = 'wrap';
+    const which = el('select');
+    for (const s of IM.sources) { const o = el('option', null, s.name); o.value = s.name; if (s === src) o.selected = true; which.append(o); }
+    which.onchange = () => { IM.pick = which.value; IM.profile = null; render(); };
+    box.append(which);
+    if (src.profiles.length > 1) {
+      const prof = el('select');
+      for (const [dir, name] of src.profiles) { const o = el('option', null, name); o.value = dir; if (dir === (IM.profile || src.profiles[0][0])) o.selected = true; prof.append(o); }
+      prof.onchange = () => { IM.profile = prof.value; };
+      box.append(prof);
+    }
+    rows.push(item('From another browser', 'Its bookmarks, history and saved passwords, read from its own files. Nothing is changed there', box));
+    const what = el('div'); what.style.display = 'flex'; what.style.gap = '14px'; what.style.alignItems = 'center'; what.style.flexWrap = 'wrap';
+    for (const [k, label] of [['bookmarks', 'Bookmarks'], ['history', 'History'], ['passwords', 'Passwords']]) {
+      const l = el('label'); l.style.display = 'flex'; l.style.gap = '5px'; l.style.alignItems = 'center';
+      const c = el('input'); c.type = 'checkbox'; c.checked = IM.what[k]; c.onchange = () => { IM.what[k] = c.checked; };
+      l.append(c, document.createTextNode(label));
+      what.append(l);
+    }
+    const go = pill(IM.busy ? 'Bringing in…' : 'Import', () => {
+      if (IM.busy) return;
+      IM.busy = true; IM.note = '';
+      post({ t: 'import', source: src.name, profile: IM.profile || src.profiles[0][0], ...IM.what });
+      render();
+    }, IM.busy);
+    what.append(go);
+    rows.push(item('Bring in', null, what, { sub: true }));
+  }
+  if (IM.note) rows.push(item(IM.note, null, null, { sub: true }));
+  const files = el('div'); files.style.display = 'flex'; files.style.gap = '8px';
+  files.append(pill('Bookmarks file…', () => post({ t: 'importFile', kind: 'bookmarks' })), pill('Passwords file…', () => post({ t: 'importFile', kind: 'passwords' })));
+  rows.push(item('From a file', 'A bookmarks .html any browser exports, or a passwords .csv from Chrome, Edge, Firefox or a password manager', files));
+  return rows;
+}
+
+/// Settings › Passwords: every site and account kept, a password shown
+/// or copied only after Windows Hello.
+function passwords() {
+  const rows = [item('Offer to save passwords', 'When you sign in, Lull offers to keep the password, and fills it in next time. They are kept in Windows Credential Manager, under your Windows account', toggle('passwords.offer'))];
+  const search = el('input'); search.type = 'text'; search.id = 'pw-filter'; search.placeholder = 'Search passwords'; search.value = PW.filter;
+  search.oninput = () => { PW.filter = search.value; render(); };
+  const add = pill('Add…', () => { PW.adding = PW.adding ? null : { site: '', account: '', password: '' }; render(); });
+  const head = el('div'); head.style.display = 'flex'; head.style.gap = '8px'; head.style.alignItems = 'center';
+  head.append(search, add);
+  rows.push(item(PW.list.length ? `${PW.list.length} saved` : 'None saved yet', null, head));
+  if (PW.adding) {
+    const a = PW.adding;
+    const box = el('div'); box.style.display = 'flex'; box.style.gap = '6px'; box.style.flexWrap = 'wrap'; box.style.alignItems = 'center';
+    const field = (id, ph, key, type) => { const i = el('input'); i.id = id; i.type = type || 'text'; i.placeholder = ph; i.value = a[key]; i.oninput = () => { a[key] = i.value; }; i.autocomplete = 'off'; i.spellcheck = false; return i; };
+    const pwBox = field('pw-add-pass', 'Password', 'password', 'password');
+    const eye = pill('Show', () => { pwBox.type = pwBox.type === 'password' ? 'text' : 'password'; eye.textContent = pwBox.type === 'password' ? 'Show' : 'Hide'; });
+    const save = pill('Save', () => { if (!a.site.trim() || !a.password) return; post({ t: 'passwordAdd', site: a.site, account: a.account, password: a.password }); PW.adding = null; render(); });
+    box.append(field('pw-add-site', 'example.com', 'site'), field('pw-add-user', 'Account', 'account'), pwBox, eye, save);
+    rows.push(item('Add a password', null, null, { sub: true, below: box }));
+  }
+  const q = PW.filter.trim().toLowerCase();
+  for (const e of PW.list.filter(e => !q || e.site.toLowerCase().includes(q) || e.account.toLowerCase().includes(q))) {
+    const k = e.site + '\n' + e.account;
+    const box = el('div'); box.style.display = 'flex'; box.style.gap = '6px'; box.style.alignItems = 'center';
+    const shown = PW.shown[k];
+    if (shown && shown.password != null) { const code = el('code', null, shown.password); code.style.userSelect = 'all'; box.append(code); }
+    else if (shown && shown.note) box.append(el('span', 'value', shown.note));
+    box.append(
+      pill('Show', () => post({ t: 'passwordShow', site: e.site, account: e.account })),
+      pill('Copy', () => post({ t: 'passwordCopy', site: e.site, account: e.account })),
+    );
+    const del = pill('Delete', () => {
+      if (del.dataset.sure) { post({ t: 'passwordDelete', site: e.site, account: e.account }); return; }
+      del.dataset.sure = '1'; del.textContent = 'Delete for good'; del.classList.add('danger');
+    });
+    box.append(del);
+    rows.push(item(e.site.replace(/^https:\/\//, ''), e.account || '(no account name)', box, { sub: true }));
+  }
+  if (PW.never.length) {
+    for (const site of PW.never) {
+      rows.push(item(site.replace(/^https:\/\//, ''), 'Never offered here', pill('Offer again', () => post({ t: 'neverRemove', site })), { sub: true }));
+    }
+  }
+  return rows;
+}
+
 function render() {
   const page = document.getElementById('page');
   const focused = document.activeElement && document.activeElement.id;
@@ -320,6 +428,9 @@ function render() {
       item('Float a playing video when you leave its tab', 'It keeps playing in a small window above everything. Double-click it to go back', toggle('float.leave')),
       item('Move and resize with Hide Elements', 'Drag what is outlined to move it, its right or bottom edge to resize it. A click still hides', toggle('hiding.shapes')),
     ]),
+    group('Passwords', passwords()),
+    group('Import', importing()),
+    group('Sync', syncing()),
     group('Profiles', profiles()),
     group('Send Links to a Space', routes()),
     group('Opening', [
@@ -344,7 +455,28 @@ wv && wv.addEventListener('message', e => {
   const m = e.data;
   if (m.t === 'prefs') {
     if (P && P['shield.myFilters'] !== m.prefs['shield.myFilters']) typing.mine = null;
-    P = m.prefs; ENGINES = m.engines; FILTERS = m.filters; SPACES = m.spaces || []; PROFILES = m.profiles || []; render();
+    SYNC = m.sync || {}; P = m.prefs; ENGINES = m.engines; FILTERS = m.filters; SPACES = m.spaces || []; PROFILES = m.profiles || []; render();
+  }
+  else if (m.t === 'passwords') { PW.list = m.list || []; PW.never = m.never || []; render(); }
+  else if (m.t === 'passwordShown') {
+    const k = m.site + '\n' + m.account;
+    PW.shown[k] = m.refused ? { note: 'Not shown: Windows Hello did not confirm it was you' } : m.copied ? { note: 'Copied' } : { password: m.password };
+    render();
+    // Never for longer than it takes to read it.
+    clearTimeout(PW.timers[k]);
+    PW.timers[k] = setTimeout(() => { delete PW.shown[k]; render(); }, m.password != null ? 20000 : 3000);
+  }
+  else if (m.t === 'importSources') { IM.sources = m.sources || []; if (IM.sources.length && !IM.pick) IM.pick = IM.sources[0].name; render(); }
+  else if (m.t === 'imported') {
+    IM.busy = false;
+    const parts = [];
+    if (m.bookmarks) parts.push(`${m.bookmarks} bookmark${m.bookmarks === 1 ? '' : 's'}`);
+    if (m.history) parts.push(`${m.history} page${m.history === 1 ? '' : 's'} of history`);
+    if (m.passwords) parts.push(`${m.passwords} password${m.passwords === 1 ? '' : 's'}`);
+    let note = parts.length ? `Brought in ${parts.join(', ')}.` : 'Nothing new to bring in.';
+    if (m.sealed) note += ` ${m.sealed} password${m.sealed === 1 ? ' is' : 's are'} locked to ${m.name}: export them from ${m.name} as a .csv file (in its password settings) and choose that file below.`;
+    IM.note = note;
+    render();
   }
   else if (m.t === 'win') {
     const b = document.querySelector('#band .door[data-a=max]');
@@ -353,3 +485,5 @@ wv && wv.addEventListener('message', e => {
   }
 });
 post({ t: 'ready' });
+post({ t: 'passwords' });
+post({ t: 'importSources' });

@@ -159,6 +159,17 @@ pub struct Prefs {
     /// A look into folded folders and groups on hover (Search: off).
     #[serde(rename = "pins.peek", default)]
     pub pins_peek: bool,
+    /// Offer to save a password sent from a page, and to fill one in
+    /// (Search: on).
+    #[serde(rename = "passwords.offer", default = "yes")]
+    pub passwords_offer: bool,
+    /// Extensions in spaces with their own sign-ins and in other profiles
+    /// too, each running its own copy there (Search: everywhere).
+    #[serde(rename = "extensions.everywhere", default = "yes")]
+    pub extensions_everywhere: bool,
+    /// The folder synced through (Search's sync.folder); empty: off.
+    #[serde(rename = "sync.folder", default)]
+    pub sync_folder: String,
     #[serde(rename = "spaces.links", default)]
     pub spaces_links: bool,
     /// Each site and the space its links open in.

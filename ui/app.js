@@ -737,6 +737,7 @@ function tabMenu(id, x, y) {
     null,
     inSplit(id) ? ['Remove from Split View', () => post({ t: 'splitLeave', id }), true]
       : ['Open in Split View', () => post({ t: 'splitAdd', id }), id !== S.active && !(S.split && S.split.full)],
+    [S.tabs.find(x => x.id === id) && S.bookmarked && id === S.active ? 'Edit Bookmark…' : 'Bookmark Page…', () => post({ t: 'bmTab', tab: id }), page && !t.private],
     ['Move to Space…', () => setTimeout(() => showMenu(x, y, (S.spaces || []).filter(sp => sp.id !== S.space).map(sp => [sp.name, () => post({ t: 'toSpace', id, space: sp.id }), true])), 0), (S.spaces || []).length > 1 && page && !t.pin && !t.private],
     null,
     ['Copy Address', () => post({ t: 'copy', id, kind: 'address' }), page],
@@ -1198,12 +1199,12 @@ function sendRegions() {
     R.min = rect(panel.querySelector('.cap.min'));
     R.max = rect(panel.querySelector('.cap.max'));
     R.close = rect(panel.querySelector('.cap.close'));
-    for (const e of ['#menu', '#chip', '#look', '#notice', '#veils', '#spacecard', '#pop', '#sensor.on', '#peek']) {
+    for (const e of ['#menu', '#chip', '#look', '#notice', '#veils', '#spacecard', '#pop', '#sensor.on', '#peek', '#pwcard']) {
       const n = $(e); if (n && !n.hidden) { const r = rect(n); if (r) R.capture.push(r); }
     }
     if (ui.slide) { const r = rect(panel); if (r) R.capture.push(r); }
     for (const d of ui.seams || []) { const r = rect(d); if (r) R.capture.push(r); }
-    R.full = ui.menu || !!(ui.field && ui.field.kind !== 'blank') || ui.renaming != null || !!ui.spaceCard || !!ui.spread;
+    R.full = ui.menu || !!(ui.field && ui.field.kind !== 'blank') || ui.renaming != null || !!ui.spaceCard || !!ui.spread || !!ui.bookmarks;
   }
   const json = JSON.stringify(R);
   if (json === ui.regions) return;
@@ -1410,6 +1411,8 @@ function renderSpread() {
 
 function renderSpaces() {
   renderSpread();
+  renderBookmarks();
+  renderPasswordCard();
   if (openSpaceCard.refresh) openSpaceCard.refresh();
   washFrame();
   const foot = $('.spaces', col);
@@ -1999,3 +2002,220 @@ document.addEventListener('mouseover', e => {
   }, 500);
 });
 addEventListener('keydown', () => hidePeek(), true);
+
+
+// ---------------------------------------------------------------- bookmarks
+// After Search's Bookmarks.swift (MIT, see LICENSE-Search): the list over
+// the page, its folders opened in place; a card at its top for the page just
+// kept, to name and file it.
+const bm = { open: new Set(), filter: '', key: null, drag: null };
+
+function bmIcon(url) {
+  const span = el('span', 'bmicon');
+  let host = ''; try { host = new URL(url).hostname.toLowerCase(); } catch { }
+  if (host) {
+    const im = el('img'); im.src = `https://lull-icons.example/${host}.png`;
+    im.onerror = () => { im.remove(); span.textContent = host.replace(/^www\./, '').charAt(0).toUpperCase(); };
+    span.append(im);
+  }
+  return span;
+}
+function bmPretty(url) { try { const u = new URL(url); return (u.host + u.pathname).replace(/^www\./, '').replace(/\/$/, ''); } catch { return url; } }
+function bmFolders(nodes, depth = 0, out = []) {
+  for (const n of nodes) if (!n.url) { out.push([n.id, n.title, depth]); bmFolders(n.children || [], depth + 1, out); }
+  return out;
+}
+function bmFind(nodes, id, parent = null) {
+  for (const [i, n] of nodes.entries()) {
+    if (n.id === id) return { node: n, parent, index: i };
+    if (n.children) { const f = bmFind(n.children, id, n); if (f) return f; }
+  }
+  return null;
+}
+function bmSites(nodes, out = []) { for (const n of nodes) { if (n.url) out.push(n); else bmSites(n.children || [], out); } return out; }
+
+function folderMenuItems(id, act) {
+  return [['Top Level', () => act(null), true], ...bmFolders(S.bookmarks).filter(f => f[0] !== id).map(([fid, name, d]) => ['  '.repeat(d) + name, () => act(fid), true])];
+}
+
+function bmMenu(n, x, y) {
+  if (n.url) {
+    showMenu(x, y, [
+      ['Open', () => post({ t: 'bmOpen', id: n.id, how: 'here' }), true],
+      ['Open in New Tab', () => post({ t: 'bmOpen', id: n.id, how: 'new' }), true],
+      null,
+      ['Rename…', () => askText('Rename Bookmark', 'Name', n.title, title => post({ t: 'bmEdit', id: n.id, title })), true],
+      ['Edit Address…', () => askText('Edit Address', 'Address', n.url, url => post({ t: 'bmEdit', id: n.id, url })), true],
+      ['Move to Folder…', () => setTimeout(() => showMenu(x, y, folderMenuItems(n.id, into => post({ t: 'bmMove', id: n.id, into }))), 0), true],
+      null,
+      ['Copy Address', () => navigator.clipboard && navigator.clipboard.writeText(n.url), true],
+      ['Delete', () => post({ t: 'bmDelete', id: n.id }), true],
+    ]);
+  } else {
+    showMenu(x, y, [
+      ['Open All in Tabs', () => post({ t: 'bmOpenAll', id: n.id }), bmSites(n.children || []).length > 0],
+      null,
+      ['Rename…', () => askText('Rename Folder', 'Name', n.title, title => post({ t: 'bmEdit', id: n.id, title })), true],
+      ['New Folder Inside…', () => askText('New Folder', 'Name', '', name => post({ t: 'bmFolder', name, into: n.id })), true],
+      ['Move to Folder…', () => setTimeout(() => showMenu(x, y, folderMenuItems(n.id, into => post({ t: 'bmMove', id: n.id, into }))), 0), true],
+      null,
+      ['Delete Folder and All in It', () => post({ t: 'bmDelete', id: n.id }), true],
+    ]);
+  }
+}
+
+function bmRow(n, depth, parent, index) {
+  const r = el('div', 'bmrow' + (n.url ? '' : ' folder' + (bm.open.has(n.id) ? ' opened' : '')));
+  r.style.paddingLeft = (10 + depth * 18) + 'px';
+  if (n.url) {
+    r.append(bmIcon(n.url), el('span', 'bmtitle', n.title || bmPretty(n.url)), el('span', 'bmhost', bmPretty(n.url)));
+    r.title = n.url;
+    r.addEventListener('click', e => post({ t: 'bmOpen', id: n.id, how: e.ctrlKey || e.metaKey ? 'background' : 'here' }));
+    r.addEventListener('auxclick', e => { if (e.button === 1) post({ t: 'bmOpen', id: n.id, how: 'background' }); });
+  } else {
+    r.append(el('span', 'chev', '\uE76C'), el('span', 'fglyph', '\uE8B7'), el('span', 'bmtitle', n.title), el('span', 'bmhost', String(bmSites(n.children || []).length)));
+    r.addEventListener('click', () => { bm.open.has(n.id) ? bm.open.delete(n.id) : bm.open.add(n.id); bm.key = null; renderBookmarks(); });
+  }
+  r.addEventListener('contextmenu', e => { e.preventDefault(); bmMenu(n, e.clientX, e.clientY); });
+  r.draggable = true;
+  r.addEventListener('dragstart', e => { bm.drag = n.id; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', n.url || n.title); });
+  r.addEventListener('dragover', e => { if (bm.drag && bm.drag !== n.id) { e.preventDefault(); r.classList.add(!n.url && e.offsetY > 6 && e.offsetY < r.offsetHeight - 6 ? 'into' : 'before'); } });
+  r.addEventListener('dragleave', () => r.classList.remove('into', 'before'));
+  r.addEventListener('drop', e => {
+    e.preventDefault();
+    const into = r.classList.contains('into');
+    r.classList.remove('into', 'before');
+    if (!bm.drag) return;
+    if (into) post({ t: 'bmMove', id: bm.drag, into: n.id });
+    else {
+      // Before this row, in its folder; counted as the list reads before the move.
+      const from = bmFind(S.bookmarks, bm.drag);
+      let at = index;
+      if (from && (from.parent ? from.parent.id : null) === (parent ? parent.id : null) && from.index < index) at -= 1;
+      post({ t: 'bmMove', id: bm.drag, into: parent ? parent.id : null, index: at });
+    }
+    bm.drag = null;
+  });
+  return r;
+}
+
+function bmTree(nodes, depth, parent, out) {
+  nodes.forEach((n, i) => {
+    out.push(bmRow(n, depth, parent, i));
+    if (!n.url && bm.open.has(n.id)) {
+      if (!(n.children || []).length) { const none = el('div', 'bmnone', 'Empty'); none.style.paddingLeft = (28 + (depth + 1) * 18) + 'px'; out.push(none); }
+      bmTree(n.children || [], depth + 1, n, out);
+    }
+  });
+  return out;
+}
+
+function bmCard(n) {
+  const c = el('div', 'bmcard');
+  const found = bmFind(S.bookmarks, n.id);
+  c.append(el('div', 'bmcard-title', found && found.parent ? `Bookmarked in ${found.parent.title}` : 'Bookmarked'));
+  const name = el('input', 'bmname'); name.value = n.title; name.placeholder = 'Name';
+  const sel = el('select', 'bmfolder');
+  for (const [id, label, d] of [[null, 'Top Level', 0], ...bmFolders(S.bookmarks)]) {
+    const o = el('option', null, '  '.repeat(d) + label); o.value = id || ''; if ((found && found.parent ? found.parent.id : '') === (id || '')) o.selected = true; sel.append(o);
+  }
+  const nf = el('option', null, 'New Folder…'); nf.value = '__new'; sel.append(nf);
+  sel.onchange = () => {
+    if (sel.value === '__new') { askText('New Folder', 'Name', '', name => post({ t: 'bmFolder', name, card: n.id })); return; }
+    post({ t: 'bmEdit', id: n.id, into: sel.value || null });
+  };
+  const row = el('div', 'bmcard-row');
+  const remove = el('button', 'pill', 'Remove'); remove.onclick = () => { post({ t: 'bmDelete', id: n.id }); post({ t: 'bookmarks', on: false }); };
+  const done = el('button', 'pill strong', 'Done');
+  const finish = () => { if (name.value.trim() !== n.title) post({ t: 'bmEdit', id: n.id, title: name.value }); post({ t: 'bookmarks', on: false }); };
+  done.onclick = finish;
+  name.addEventListener('keydown', e => { if (e.key === 'Enter') finish(); });
+  row.append(remove, done);
+  c.append(name, sel, row);
+  setTimeout(() => { name.focus(); name.select(); }, 0);
+  return c;
+}
+
+function renderBookmarks() {
+  let box = $('#bookmarks');
+  const want = !!S.bookmarks && !S.fullscreen;
+  if (!want) { if (box) { box.remove(); ui.bookmarks = false; bm.key = null; sendRegions(); } return; }
+  if (!box) {
+    box = el('div'); box.id = 'bookmarks'; document.body.append(box);
+    box.addEventListener('click', e => { if (e.target === box) post({ t: 'bookmarks', on: false }); });
+    box.addEventListener('keydown', e => { if (e.key === 'Escape') { e.stopPropagation(); post({ t: 'bookmarks', on: false }); } });
+  }
+  box.style.left = S.card.x + 'px'; box.style.top = S.card.y + 'px'; box.style.width = S.card.w + 'px'; box.style.height = S.card.h + 'px';
+  const key = JSON.stringify([S.bookmarks, S.bookmarkCard, bm.filter, [...bm.open]]);
+  if (key !== bm.key) {
+    bm.key = key;
+    const plate = el('div', 'bmplate');
+    const head = el('div', 'bmhead');
+    const search = el('input', 'bmsearch'); search.placeholder = 'Search bookmarks'; search.value = bm.filter;
+    search.oninput = () => { bm.filter = search.value; renderBookmarks(); const s2 = $('#bookmarks .bmsearch'); if (s2) { s2.focus(); s2.setSelectionRange(s2.value.length, s2.value.length); } };
+    const nf = el('button', 'pill', 'New Folder'); nf.onclick = () => askText('New Folder', 'Name', '', name => post({ t: 'bmFolder', name }));
+    const close = el('button', 'door', G.close); close.title = 'Close'; close.onclick = () => post({ t: 'bookmarks', on: false });
+    head.append(el('div', 'bmheading', 'Bookmarks'), search, nf, close);
+    plate.append(head);
+    const card = S.bookmarkCard && bmFind(S.bookmarks, S.bookmarkCard);
+    if (card) plate.append(bmCard(card.node));
+    const list = el('div', 'bmlist');
+    if (bm.filter.trim()) {
+      const q = bm.filter.trim().toLowerCase();
+      const hits = bmSites(S.bookmarks).filter(n => (n.title || '').toLowerCase().includes(q) || n.url.toLowerCase().includes(q));
+      list.append(...(hits.length ? hits.map((n, i) => bmRow(n, 0, null, i)) : [el('div', 'bmnone', 'No bookmarks match')]));
+    } else if (!S.bookmarks.length) {
+      list.append(el('div', 'bmnone', 'No bookmarks yet. Ctrl+Shift+B keeps the page in front; you can also bring yours in from another browser in Settings.'));
+    } else {
+      // A top level that is one folder and nothing else opens with the list.
+      if (S.bookmarks.length === 1 && !S.bookmarks[0].url && !bm.seenOnly) { bm.open.add(S.bookmarks[0].id); bm.seenOnly = true; }
+      list.append(...bmTree(S.bookmarks, 0, null, []));
+    }
+    plate.append(list);
+    box.replaceChildren(plate);
+    if (!card && !ui.bookmarks) setTimeout(() => { const s2 = $('#bookmarks .bmsearch'); if (s2) s2.focus(); }, 0);
+  }
+  if (!ui.bookmarks) { ui.bookmarks = true; sendRegions(); }
+}
+
+
+// ---------------------------------------------------------------- passwords
+// After Search's PageQuestions.swift (MIT, see LICENSE-Search): a password
+// just sent is offered a place in the vault; a sign-in box with accounts
+// kept for its site offers to fill one. A card at the page's top right.
+function renderPasswordCard() {
+  let card = $('#pwcard');
+  const offer = !S.fullscreen && S.pwOffer;
+  const fill = !S.fullscreen && !offer && S.pwFill && S.pwFill.accounts.length ? S.pwFill : null;
+  if (!offer && !fill) { if (card) { card.remove(); sendRegions(); } return; }
+  const key = JSON.stringify([offer, fill]);
+  if (!card) { card = el('div'); card.id = 'pwcard'; document.body.append(card); }
+  card.style.top = (S.card.y + 10) + 'px';
+  card.style.left = (S.card.x + S.card.w - 10) + 'px';
+  if (card.dataset.key === key) return;
+  card.dataset.key = key;
+  card.replaceChildren();
+  if (offer) {
+    const q = offer.changed ? `Update the password for ${offer.user} on ${offer.host}?`
+      : offer.user ? `Save the password for ${offer.user} on ${offer.host}?` : `Save this password for ${offer.host}?`;
+    const row = el('div', 'pwrow');
+    const keep = el('button', 'pill strong', offer.changed ? 'Update' : 'Save'); keep.onclick = () => post({ t: 'pwKeep' });
+    const drop = el('button', 'pill quiet', 'Not now'); drop.onclick = () => post({ t: 'pwDrop' });
+    row.append(keep, drop);
+    if (!offer.changed) { const never = el('button', 'pill quiet', 'Never here'); never.onclick = () => post({ t: 'pwNever' }); row.append(never); }
+    card.append(el('div', 'pwq', q), row);
+  } else {
+    const head = el('div', 'pwhead');
+    head.append(el('div', 'pwq', `Sign in to ${fill.host}`));
+    const x = el('button', 'door', G.close); x.title = 'Not now'; x.onclick = () => post({ t: 'pwFillAway' });
+    head.append(x);
+    card.append(head);
+    for (const a of fill.accounts) {
+      const b = el('button', 'pwacct');
+      b.append(el('span', 'pwkey', '🔑'), el('span', null, a || '(no account name)'));
+      b.onclick = () => post({ t: 'pwFillGo', account: a });
+      card.append(b);
+    }
+  }
+  sendRegions();
+}

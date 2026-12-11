@@ -55,6 +55,8 @@ pub const TIMER_FOLD: usize = 3;
 pub const TIMER_FLOAT: usize = 9;
 /// Once, a moment after a page shows or loads: its picture.
 pub const TIMER_PICTURE: usize = 10;
+/// The next sync pass (Search: every half minute, and a moment after a change).
+pub const TIMER_SYNC: usize = 11;
 /// Once a minute: put tabs left alone long enough to sleep.
 const TIMER_SLEEP: usize = 4;
 #[cfg(not(debug_assertions))]
@@ -549,6 +551,13 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                             SetTimer(Some(hwnd), TIMER_FOLD, 8, None);
                         }
                     }
+                    TIMER_SYNC => {
+                        KillTimer(Some(hwnd), TIMER_SYNC).ok();
+                        with_app(|app| {
+                            app.sync_pass();
+                            app.settle();
+                        });
+                    }
                     TIMER_PICTURE => {
                         KillTimer(Some(hwnd), TIMER_PICTURE).ok();
                         with_app(|app| app.take_pictures());
@@ -569,6 +578,14 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             }
             crate::shield::custom::WM_FILTERS => {
                 with_app(|app| app.filters_done());
+                LRESULT(0)
+            }
+            crate::app::WM_IMPORT => {
+                with_app(|app| app.import_done());
+                LRESULT(0)
+            }
+            crate::hello::WM_HELLO => {
+                with_app(|app| app.hello_done());
                 LRESULT(0)
             }
             crate::app::WM_FEEDS => {
@@ -751,6 +768,28 @@ pub fn show_quietly(hwnd: HWND) {
             }
         }
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+}
+
+/// The file picker for one kind of file: its path, or None when cancelled.
+pub fn pick_file(owner: HWND, title: &str, kind: &str, pattern: &str) -> Option<String> {
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{Common::COMDLG_FILTERSPEC, FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH};
+    unsafe {
+        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let o = d.GetOptions().ok()?;
+        d.SetOptions(o | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM).ok()?;
+        let _ = d.SetTitle(&windows::core::HSTRING::from(title));
+        let name = windows::core::HSTRING::from(kind);
+        let spec = windows::core::HSTRING::from(pattern);
+        let filters = [COMDLG_FILTERSPEC { pszName: windows::core::PCWSTR(name.as_ptr()), pszSpec: windows::core::PCWSTR(spec.as_ptr()) }];
+        let _ = d.SetFileTypes(&filters);
+        d.Show(Some(owner)).ok()?;
+        let item = d.GetResult().ok()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _));
+        s
     }
 }
 

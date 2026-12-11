@@ -44,6 +44,10 @@ pub enum Command {
     Space(usize),
     /// Ctrl+Alt+N: Split View (Search's Option+Cmd+N).
     SplitView,
+    /// Ctrl+Shift+B: keep the page in front (Search's Shift+Cmd+B).
+    Bookmark,
+    /// Ctrl+Shift+O: the bookmarks (a Windows extra, as in Chrome and Edge).
+    Bookmarks,
 }
 
 const VK_TAB: u32 = 0x09;
@@ -90,6 +94,8 @@ pub fn command(k: KeyPress) -> Option<Command> {
         v if c && !a && s && v == key('H') => Hide,
         v if c && !a && s && v == key('U') => Hidden,
         v if c && !a && s && v == key('N') => NewPrivateTab,
+        v if c && !a && s && v == key('B') => Bookmark,
+        v if c && !a && s && v == key('O') => Bookmarks,
         v if a && !c && !s && (key('1')..=key('9')).contains(&v) => Space((v - key('1')) as usize),
         v if c && a && !s && v == key('N') => SplitView,
         // Windows extras that don't clash with the above.
