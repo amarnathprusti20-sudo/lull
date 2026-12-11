@@ -112,6 +112,35 @@ pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], rounds: u64, len: usize) -> O
     Some(out)
 }
 
+pub fn sha256(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; 32];
+    unsafe {
+        let _ = BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut out);
+    }
+    out
+}
+
+/// Whether `sig` (r and s, 32 bytes each) is the ECDSA P-256 signature of
+/// `data`'s SHA-256 by the key whose public point is `xy` (x then y).
+pub fn ecdsa_p256_verify(xy: &[u8], data: &[u8], sig: &[u8]) -> bool {
+    if xy.len() != 64 || sig.len() != 64 {
+        return false;
+    }
+    let mut blob = Vec::with_capacity(8 + 64);
+    blob.extend_from_slice(&BCRYPT_ECDSA_PUBLIC_P256_MAGIC.to_le_bytes());
+    blob.extend_from_slice(&32u32.to_le_bytes());
+    blob.extend_from_slice(xy);
+    let hash = sha256(data);
+    unsafe {
+        let mut key = BCRYPT_KEY_HANDLE::default();
+        if BCryptImportKeyPair(BCRYPT_ECDSA_P256_ALG_HANDLE, None, BCRYPT_ECCPUBLIC_BLOB, &mut key, &blob, 0).is_err() {
+            return false;
+        }
+        let key = Key(key);
+        BCryptVerifySignature(key.0, None, &hash, sig, BCRYPT_FLAGS(0)).is_ok()
+    }
+}
+
 #[allow(dead_code)]
 const _UNUSED: PCWSTR = w!("");
 
@@ -128,6 +157,23 @@ mod tests {
         // AES-256-GCM, NIST test case 13: zero key, zero iv, empty text.
         let tag = [0x53, 0x0f, 0x8a, 0xfb, 0xc7, 0x45, 0x36, 0xb9, 0xa9, 0x63, 0xb4, 0xf1, 0xc4, 0xcb, 0x73, 0x8b];
         assert_eq!(aes_gcm_open(&[0; 32], &[0; 12], &tag), Some(vec![]));
+        assert_eq!(sha256(b"abc")[..4], [0xba, 0x78, 0x16, 0xbf]);
+        // A key made here: its signature verifies, a changed byte doesn't.
+        unsafe {
+            let mut k = BCRYPT_KEY_HANDLE::default();
+            BCryptGenerateKeyPair(BCRYPT_ECDSA_P256_ALG_HANDLE, &mut k, 256, 0).unwrap();
+            BCryptFinalizeKeyPair(k, 0).unwrap();
+            let mut blob = vec![0u8; 8 + 64];
+            let mut n = 0u32;
+            BCryptExportKey(k, None, BCRYPT_ECCPUBLIC_BLOB, Some(&mut blob), &mut n, 0).unwrap();
+            let data = b"lull update";
+            let hash = sha256(data);
+            let mut sig = vec![0u8; 64];
+            BCryptSignHash(k, None, &hash, Some(&mut sig), &mut n, BCRYPT_FLAGS(0)).unwrap();
+            assert!(ecdsa_p256_verify(&blob[8..72], data, &sig));
+            assert!(!ecdsa_p256_verify(&blob[8..72], b"lull updatf", &sig));
+            let _ = BCryptDestroyKey(k);
+        }
         let bad = [0u8; 16];
         assert_eq!(aes_gcm_open(&[0; 32], &[0; 12], &bad), None);
     }

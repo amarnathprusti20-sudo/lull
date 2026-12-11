@@ -1,0 +1,55 @@
+# Builds and tests Lull on every push. A tag like v0.2.0 also makes the
+# installer, signs the update zip, and publishes a GitHub Release.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --release
+      - name: Build
+        run: cargo build --release
+      - name: Version from the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $v = '${{ github.ref_name }}'.TrimStart('v')
+          $cargo = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ($v -ne $cargo) { throw "Tag $v and Cargo.toml $cargo differ" }
+          "VERSION=$v" >> $env:GITHUB_ENV
+      - name: Installer
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=$env:VERSION" installer\lull.iss
+      - name: Update zip and its signature
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          LULL_UPDATE_KEY: ${{ secrets.LULL_UPDATE_KEY }}
+        run: |
+          Compress-Archive -Path target\release\lull.exe -DestinationPath dist\lull-x64.zip
+          if ($env:LULL_UPDATE_KEY) { pip install --quiet cryptography; python tools/sign.py dist\lull-x64.zip } else { Write-Warning "No LULL_UPDATE_KEY: the release has no update signature" }
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $files = @('dist\lull-setup-x64.exe', 'dist\lull-x64.zip')
+          if (Test-Path dist\lull-x64.zip.sig) { $files += 'dist\lull-x64.zip.sig' }
+          gh release create $env:GITHUB_REF_NAME @files --title "Lull $env:VERSION" --generate-notes

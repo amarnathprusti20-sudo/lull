@@ -33,6 +33,7 @@ mod floater;
 mod bookmarks;
 mod pins;
 mod vault;
+mod updater;
 mod extensions;
 mod sync;
 mod hello;
@@ -66,11 +67,28 @@ fn main() -> Result<()> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
+    // Addresses from Windows (Lull as the default browser, a link from
+    // another app): to the Lull already open, if there is one.
+    let links: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with("--")).collect();
+    let quiet = cfg!(debug_assertions) && std::env::var_os("LULL_QUIET").is_some();
+    if !quiet && window::hand_to_running(&links) {
+        return Ok(());
+    }
+    // A finished update waiting from last time takes its place first.
+    updater::settle();
+
     let hwnd = window::create()?;
     events::set_window(hwnd);
-    let app = app::App::new(hwnd)?;
+    let mut app = app::App::new(hwnd)?;
     window::set_dark(hwnd, &app.prefs.look);
+    if !links.is_empty() {
+        app.open_external(&links);
+    }
     window::start(app);
+    unsafe {
+        // The first look for an update a minute after start, then hourly.
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), window::TIMER_UPDATE, 60_000, None);
+    }
 
     unsafe {
         if cfg!(debug_assertions) && std::env::var_os("LULL_QUIET").is_some() {

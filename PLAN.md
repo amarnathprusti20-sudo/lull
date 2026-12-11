@@ -214,6 +214,26 @@ turns each on or off, pins, opens its options, updates or reloads it, and
 removes it. Checked with local test extensions (a Chrome folder and a
 Firefox .xpi); the store downloads were not run in testing.
 
+### Milestone 7 status
+
+Done: an original crescent-moon icon (assets/lull.ico) built into lull.exe
+with its version (build.rs, the Windows SDK's rc.exe). A per-user Inno
+Setup installer (installer/lull.iss, publisher "Lull", no admin) that
+registers Lull with Windows as a browser it can offer as the default;
+Settings › About Lull opens Windows' Default apps page, since Windows
+leaves the choice to the person. Links from other apps go to the Lull
+already open. Quiet updates (src/updater.rs): the newest GitHub Release is
+looked for a minute after start and then hourly, its zip is checked
+against an ECDSA P-256 signature before it is opened, and the new exe is
+swapped in to start the next time Lull opens. GitHub Actions build and test every push, and a v* tag
+makes the installer, signs the update zip and publishes the release.
+README, MIT LICENSE and THIRD-PARTY.md added.
+
+Waiting on the user: the update signing key. Until assets/update-key.pub
+holds its public half and the LULL_UPDATE_KEY secret holds the private
+key, builds don't update themselves. Not tested yet: a real update from a
+release, and the installer on this PC.
+
 Later: code signing (removes the SmartScreen warning), winget and Scoop
 packages, Linux backend.
 

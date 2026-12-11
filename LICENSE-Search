@@ -19,6 +19,7 @@ Ported so far:
   sign-in watcher and fill (src/page/forms.js, from Forms.swift), importing
   from other browsers, and sync through a folder (Sync.swift, SyncMerge.swift)
 - Extensions: the puzzle button, pinned buttons and popups (Extensions.swift)
+- Quiet updates applied at the next start (Updater.swift)
 
 ----------------------------------------------------------------------------
 

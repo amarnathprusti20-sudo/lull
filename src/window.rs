@@ -57,6 +57,8 @@ pub const TIMER_FLOAT: usize = 9;
 pub const TIMER_PICTURE: usize = 10;
 /// The next sync pass (Search: every half minute, and a moment after a change).
 pub const TIMER_SYNC: usize = 11;
+/// The next look for an update: a minute after start, then hourly.
+pub const TIMER_UPDATE: usize = 12;
 /// Once a minute: put tabs left alone long enough to sleep.
 const TIMER_SLEEP: usize = 4;
 #[cfg(not(debug_assertions))]
@@ -87,6 +89,38 @@ struct Placement {
     max: bool,
 }
 
+/// Hands `links` to a Lull already running (WM_COPYDATA) and brings its
+/// window forward. False when there is none.
+pub fn hand_to_running(links: &[String]) -> bool {
+    use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+    unsafe {
+        let Ok(other) = FindWindowW(w!("LullMainWindow"), None) else { return false };
+        if other.0.is_null() {
+            return false;
+        }
+        let text: Vec<u16> = links.join("\n").encode_utf16().collect();
+        let data = COPYDATASTRUCT { dwData: LULL_LINKS, cbData: (text.len() * 2) as u32, lpData: text.as_ptr() as *mut _ };
+        let _ = SendMessageW(other, WM_COPYDATA, Some(WPARAM(0)), Some(LPARAM(&data as *const _ as isize)));
+        if IsIconic(other).as_bool() {
+            let _ = ShowWindow(other, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(other);
+        true
+    }
+}
+
+/// WM_COPYDATA's mark for links handed over by another lull.exe.
+const LULL_LINKS: usize = 0x4C554C4C;
+
+/// Lull's icon, from lull.exe's own resources (build.rs): the windows'
+/// title bars and the taskbar.
+pub fn app_icon() -> HICON {
+    unsafe {
+        let instance = GetModuleHandleW(None).unwrap_or_default();
+        LoadIconW(Some(instance.into()), windows::core::PCWSTR(1 as _)).unwrap_or_default()
+    }
+}
+
 pub fn create() -> Result<HWND> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -95,6 +129,7 @@ pub fn create() -> Result<HWND> {
             lpfnWndProc: Some(main_proc),
             hInstance: instance.into(),
             lpszClassName: w!("LullMainWindow"),
+            hIcon: crate::window::app_icon(),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()
         };
@@ -551,6 +586,10 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                             SetTimer(Some(hwnd), TIMER_FOLD, 8, None);
                         }
                     }
+                    TIMER_UPDATE => {
+                        SetTimer(Some(hwnd), TIMER_UPDATE, 60 * 60 * 1000, None);
+                        with_app(|app| app.update_check(false));
+                    }
                     TIMER_SYNC => {
                         KillTimer(Some(hwnd), TIMER_SYNC).ok();
                         with_app(|app| {
@@ -578,6 +617,22 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             }
             crate::shield::custom::WM_FILTERS => {
                 with_app(|app| app.filters_done());
+                LRESULT(0)
+            }
+            WM_COPYDATA => {
+                let data = &*(lparam.0 as *const windows::Win32::System::DataExchange::COPYDATASTRUCT);
+                if data.dwData == LULL_LINKS && !data.lpData.is_null() {
+                    let words = std::slice::from_raw_parts(data.lpData as *const u16, data.cbData as usize / 2);
+                    let links: Vec<String> = String::from_utf16_lossy(words).split('\n').filter(|l| !l.trim().is_empty()).map(str::to_string).collect();
+                    with_app(|app| {
+                        app.open_external(&links);
+                        app.settle();
+                    });
+                }
+                LRESULT(1)
+            }
+            crate::updater::WM_UPDATE => {
+                with_app(|app| app.push_prefs_to_settings());
                 LRESULT(0)
             }
             crate::app::WM_EXT => {

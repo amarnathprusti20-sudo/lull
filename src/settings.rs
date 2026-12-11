@@ -28,6 +28,7 @@ impl SettingsWindow {
                 lpfnWndProc: Some(crate::window::settings_proc),
                 hInstance: instance.into(),
                 lpszClassName: w!("LullSettings"),
+            hIcon: crate::window::app_icon(),
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
                 ..Default::default()
             };

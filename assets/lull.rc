@@ -1,0 +1,29 @@
+// Lull's icon and version, built into lull.exe by build.rs.
+#include "lull-version.h"
+1 ICON "lull.ico"
+
+1 VERSIONINFO
+FILEVERSION LULL_V1,LULL_V2,LULL_V3,0
+PRODUCTVERSION LULL_V1,LULL_V2,LULL_V3,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Lull"
+      VALUE "FileDescription", "Lull"
+      VALUE "FileVersion", LULL_VS
+      VALUE "InternalName", "lull"
+      VALUE "LegalCopyright", "MIT License"
+      VALUE "OriginalFilename", "lull.exe"
+      VALUE "ProductName", "Lull"
+      VALUE "ProductVersion", LULL_VS
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

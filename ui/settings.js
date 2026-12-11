@@ -237,6 +237,18 @@ function routes() {
 
 const PW = { list: [], never: [], shown: {}, timers: {}, filter: '', adding: null };
 let SYNC = {};
+let UPD = {};
+
+/// Settings › About Lull: the version, updates, and the default browser.
+function aboutGroup() {
+  const st = UPD.status || {};
+  const line = { checking: 'Looking for an update…', current: st.detail, ready: st.detail, failed: st.detail, off: st.detail }[st.state] || '';
+  return [
+    item(`Lull ${UPD.version || ''}`, line || 'Updates download quietly and start the next time Lull opens', pill(st.state === 'checking' ? 'Checking…' : 'Check for Update', () => post({ t: 'updateCheck' }), st.state === 'checking' || st.state === 'off')),
+    item('Update automatically', 'Looks once an hour; nothing restarts by itself', toggle('updates.auto')),
+    item('Default browser', 'Windows asks you to choose it yourself: this opens its Default apps page on Lull', pill('Make Lull the Default…', () => post({ t: 'defaultBrowser' }))),
+  ];
+}
 const EX = { list: [], busy: false, note: '', link: '', open: null };
 
 /// Settings › Extensions: add from a store link, a package or a folder,
@@ -480,6 +492,7 @@ function render() {
     group('Import', importing()),
     group('Sync', syncing()),
     group('Extensions', extensionsGroup()),
+    group('About Lull', aboutGroup()),
     group('Profiles', profiles()),
     group('Send Links to a Space', routes()),
     group('Opening', [
@@ -504,7 +517,7 @@ wv && wv.addEventListener('message', e => {
   const m = e.data;
   if (m.t === 'prefs') {
     if (P && P['shield.myFilters'] !== m.prefs['shield.myFilters']) typing.mine = null;
-    SYNC = m.sync || {}; P = m.prefs; ENGINES = m.engines; FILTERS = m.filters; SPACES = m.spaces || []; PROFILES = m.profiles || []; render();
+    UPD = m.update || {}; SYNC = m.sync || {}; P = m.prefs; ENGINES = m.engines; FILTERS = m.filters; SPACES = m.spaces || []; PROFILES = m.profiles || []; render();
   }
   else if (m.t === 'passwords') { PW.list = m.list || []; PW.never = m.never || []; render(); }
   else if (m.t === 'passwordShown') {

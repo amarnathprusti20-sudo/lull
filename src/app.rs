@@ -4864,6 +4864,33 @@ impl App {
         self.post_ui(json!({"t": "notice", "text": text}));
     }
 
+    /// A look for an update: by the hour when updates are automatic, or
+    /// asked for in Settings.
+    pub fn update_check(&mut self, asked: bool) {
+        if asked || self.prefs.updates_auto {
+            crate::updater::check(self.hwnd.0 as isize);
+            self.push_prefs_to_settings();
+        }
+    }
+
+    /// Addresses (or files) handed to lull.exe by Windows: each in a new
+    /// tab in front. With none, the window just comes forward.
+    pub fn open_external(&mut self, links: &[String]) {
+        for l in links.iter().take(20) {
+            let l = l.trim().trim_matches('"');
+            let url = if std::path::Path::new(l).is_absolute() && std::path::Path::new(l).exists() {
+                address::file_url(l)
+            } else {
+                address::url_from(l)
+            };
+            if let Some(url) = url {
+                let id = self.add_tab(&url, None, true);
+                self.activate(id);
+            }
+        }
+        self.ui_dirty = true;
+    }
+
     fn open_settings(&mut self) {
         if let Some(s) = &self.settings {
             s.show();
@@ -4944,6 +4971,11 @@ impl App {
                 }
                 "importSources" => self.push_import_sources(),
                 "extensions" => self.push_extensions(),
+                "updateCheck" => self.update_check(true),
+                "defaultBrowser" => {
+                    // Windows lets only the person choose: its Default apps page, on Lull.
+                    let _ = std::process::Command::new("explorer.exe").arg("ms-settings:defaultapps?registeredAppUser=Lull").spawn();
+                }
                 "extInstall" | "extEnable" | "extPin" | "extRemove" | "extUpdate" | "extOptions" => self.ext_message(t, &v),
                 "syncOn" => {
                     let owner = self.settings.as_ref().map(|s| s.hwnd()).unwrap_or(self.hwnd);
@@ -5517,7 +5549,7 @@ impl App {
         }
     }
 
-    fn push_prefs_to_settings(&self) {
+    pub fn push_prefs_to_settings(&self) {
         if let Some(s) = &self.settings {
             let engines: Vec<Value> =
                 address::ENGINES.iter().map(|e| json!({"key": e.0, "name": e.1})).collect();
@@ -5527,7 +5559,8 @@ impl App {
             let spaces: Vec<Value> = self.spaces.iter().map(|s| json!({"id": s.id, "name": if several { format!("{} › {}", pname(&s.profile()), s.name) } else { s.name.clone() }})).collect();
             let profiles: Vec<Value> = self.profiles.iter().map(|p| json!({"id": p.id, "name": p.name, "personal": p.is_personal(), "current": p.id.eq_ignore_ascii_case(&self.profile)})).collect();
             let sync = json!({"others": self.sync_others, "last": self.sync_last, "problem": self.sync_problem});
-            s.post(&json!({"t": "prefs", "prefs": self.prefs, "engines": engines, "filters": self.filters, "spaces": spaces, "profiles": profiles, "sync": sync}).to_string());
+            let update = json!({"version": crate::updater::version(), "status": crate::updater::status()});
+            s.post(&json!({"t": "prefs", "prefs": self.prefs, "engines": engines, "filters": self.filters, "spaces": spaces, "profiles": profiles, "sync": sync, "update": update}).to_string());
         }
     }
 

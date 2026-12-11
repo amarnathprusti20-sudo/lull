@@ -42,6 +42,7 @@ impl Popup {
                 lpfnWndProc: Some(crate::window::popup_proc),
                 hInstance: instance.into(),
                 lpszClassName: w!("LullPopup"),
+            hIcon: crate::window::app_icon(),
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
                 ..Default::default()
             };

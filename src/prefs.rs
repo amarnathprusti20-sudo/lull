@@ -170,6 +170,9 @@ pub struct Prefs {
     /// The folder synced through (Search's sync.folder); empty: off.
     #[serde(rename = "sync.folder", default)]
     pub sync_folder: String,
+    /// Download updates and switch them in at the next start (Search: on).
+    #[serde(rename = "updates.auto", default = "yes")]
+    pub updates_auto: bool,
     #[serde(rename = "spaces.links", default)]
     pub spaces_links: bool,
     /// Each site and the space its links open in.

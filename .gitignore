@@ -12,3 +12,6 @@ Desktop.ini
 
 # Local env
 .env
+
+# Installer output
+/dist/
