@@ -196,6 +196,20 @@ fn decode_sig(b: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    /// With LULL_SIGNCHECK naming a file and its .sig beside it: that the
+    /// built-in key accepts it.
+    #[test]
+    #[ignore]
+    fn signed_file() {
+        let path = std::env::var("LULL_SIGNCHECK").unwrap();
+        let data = std::fs::read(&path).unwrap();
+        let sig = decode_sig(&std::fs::read(format!("{path}.sig")).unwrap()).unwrap();
+        assert!(crate::crypt::ecdsa_p256_verify(&key().unwrap(), &data, &sig));
+        let mut bad = data.clone();
+        bad[0] ^= 1;
+        assert!(!crate::crypt::ecdsa_p256_verify(&key().unwrap(), &bad, &sig));
+    }
+
     #[test]
     fn versions() {
         assert!(parse("v0.2.0").unwrap() > parse("0.1.9").unwrap());

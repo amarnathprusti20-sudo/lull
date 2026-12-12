@@ -229,9 +229,10 @@ swapped in to start the next time Lull opens. GitHub Actions build and test ever
 makes the installer, signs the update zip and publishes the release.
 README, MIT LICENSE and THIRD-PARTY.md added.
 
-Waiting on the user: the update signing key. Until assets/update-key.pub
-holds its public half and the LULL_UPDATE_KEY secret holds the private
-key, builds don't update themselves. Not tested yet: a real update from a
+The update signing key (made 2026-12-12): its public half is in
+assets/update-key.pub; the private key is the LULL_UPDATE_KEY Actions secret,
+with a DPAPI-sealed copy in %USERPROFILE%\.lull-signing on the user's PC.
+Not tested yet: a real update from a
 release, and the installer on this PC.
 
 Later: code signing (removes the SmartScreen warning), winget and Scoop
