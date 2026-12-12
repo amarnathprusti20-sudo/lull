@@ -14,6 +14,7 @@ use std::{path::Path, rc::Rc, sync::mpsc};
 pub use compose::{Compositor, Layer};
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, CallDevToolsProtocolMethodCompletedHandler,
+    ContextMenuRequestedEventHandler, CustomItemSelectedEventHandler,
     ContainsFullScreenElementChangedEventHandler, CursorChangedEventHandler,
     CoTaskMemPWSTR, CreateCoreWebView2CompositionControllerCompletedHandler,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
@@ -813,6 +814,65 @@ impl View {
                             n += 1;
                         }
                         args.SetResultFilePath(&HSTRING::from(target.as_os_str()))
+                    })),
+                    &mut token,
+                )?;
+            }
+
+            // Picture in Picture on the right-click menu of a page with a
+            // video. WebView2 has its own only on the video itself, which
+            // sites like YouTube cover with their controls.
+            if let (Ok(wv11), Ok(env9)) = (
+                webview.cast::<ICoreWebView2_11>(),
+                webview.cast::<ICoreWebView2_2>().and_then(|w| w.Environment()).and_then(|e| e.cast::<ICoreWebView2Environment9>()),
+            ) {
+                wv11.add_ContextMenuRequested(
+                    &ContextMenuRequestedEventHandler::create(Box::new(move |wv, args| {
+                        let (Some(wv), Some(args)) = (wv, args) else { return Ok(()) };
+                        let items = args.MenuItems()?;
+                        let mut count = 0u32;
+                        items.Count(&mut count)?;
+                        for i in 0..count {
+                            // WebView2 spells its own "pictureInPciture".
+                            let name = take_string(|p| items.GetValueAtIndex(i)?.Name(p)).to_ascii_lowercase();
+                            if name.starts_with("pictureinp") {
+                                return Ok(());
+                            }
+                        }
+                        let mut at = POINT::default();
+                        args.Location(&mut at)?;
+                        let deferral = args.GetDeferral()?;
+                        let (env9, wv2) = (env9.clone(), wv.clone());
+                        let asked = ExecuteScriptCompletedHandler::create(Box::new(move |hr, json| {
+                            if hr.is_ok() && json == "true" {
+                                if let Ok(item) = env9.CreateContextMenuItem(&HSTRING::from("Picture in Picture"), None::<&IStream>, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND) {
+                                    let wv = wv2.clone();
+                                    let mut t = 0i64;
+                                    let _ = item.add_CustomItemSelected(
+                                        &CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
+                                            // Through DevTools, as a user's press: a page may
+                                            // open Picture in Picture only on one.
+                                            let js = format!(
+                                                "(()=>{{let v=document.elementsFromPoint({x},{y}).find(e=>e.tagName==='VIDEO');\
+                                                 const a=[...document.querySelectorAll('video')].filter(e=>e.readyState>0);\
+                                                 if(!v)v=a.find(e=>!e.paused)||a.sort((p,q)=>q.clientWidth*q.clientHeight-p.clientWidth*p.clientHeight)[0];\
+                                                 if(!v)return;if(document.pictureInPictureElement===v){{document.exitPictureInPicture();return;}}\
+                                                 v.disablePictureInPicture=false;v.requestPictureInPicture().catch(()=>{{}});}})()",
+                                                x = at.x,
+                                                y = at.y
+                                            );
+                                            let params = serde_json::json!({"expression": js, "userGesture": true}).to_string();
+                                            let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+                                            wv.CallDevToolsProtocolMethod(&HSTRING::from("Runtime.evaluate"), &HSTRING::from(params), &done)
+                                        })),
+                                        &mut t,
+                                    );
+                                    let _ = items.InsertValueAtIndex(0, &item);
+                                }
+                            }
+                            deferral.Complete()
+                        }));
+                        wv.ExecuteScript(&HSTRING::from("[...document.querySelectorAll('video')].some(e=>e.readyState>0)"), &asked)
                     })),
                     &mut token,
                 )?;
