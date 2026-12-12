@@ -77,6 +77,29 @@ pub fn list() -> Vec<Entry> {
 
 #[cfg(test)]
 mod probe {
+    /// LULL_CSV: a password export; says for each row whether the vault has
+    /// it already (never a password). With LULL_APPLY=new, saves the new ones.
+    #[test]
+    #[ignore]
+    fn csv_against_vault() {
+        let path = std::env::var("LULL_CSV").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let apply = std::env::var("LULL_APPLY").unwrap_or_default();
+        let (mut new, mut same, mut diff, mut saved) = (0, 0, 0, 0);
+        for (site, user, pass) in crate::import::passwords_csv(&text) {
+            let state = match super::get(&site, &user) {
+                None => { new += 1; "new" }
+                Some(p) if p == pass => { same += 1; "same" }
+                Some(_) => { diff += 1; "different" }
+            };
+            if apply == "new" && state == "new" && super::save(&site, &user, &pass) {
+                saved += 1;
+            }
+            println!("{site} | {state}");
+        }
+        println!("new {new}, same {same}, different {diff}, saved {saved}");
+    }
+
     #[test]
     #[ignore]
     fn sites_like() {
