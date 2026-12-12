@@ -1911,7 +1911,7 @@ impl App {
         }
     }
 
-    /// For the puzzle button: each enabled extension's name, icon, whether
+    /// For the More menu: each enabled extension's name, icon, whether
     /// it is pinned and has a popup.
     fn ext_state(&self) -> Value {
         let out: Vec<Value> = self
@@ -5604,6 +5604,24 @@ impl App {
             "fold" => self.command(Command::Fold),
             "toggleLayout" => self.command(Command::ToggleLayout),
             "settings" => self.open_settings(),
+            // The More menu: Lull's commands, as its keys run them.
+            "do" => {
+                let c = match v["what"].as_str().unwrap_or("") {
+                    "newTab" => Some(Command::NewTab),
+                    "newPrivateTab" => Some(Command::NewPrivateTab),
+                    "splitView" => Some(Command::SplitView),
+                    "reopen" => Some(Command::ReopenClosed),
+                    "bookmarks" => Some(Command::Bookmarks),
+                    "bookmark" => Some(Command::Bookmark),
+                    "searchTabs" => Some(Command::SearchTabs),
+                    "reader" => Some(Command::Reader),
+                    "settings" => Some(Command::Settings),
+                    _ => None,
+                };
+                if let Some(c) = c {
+                    self.command(c);
+                }
+            }
             "sidebarWidth" => {
                 if let Some(w) = v["w"].as_f64() {
                     self.prefs.sidebar_width = w.clamp(120.0, 440.0);

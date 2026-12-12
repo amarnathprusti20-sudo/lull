@@ -126,22 +126,55 @@ function helmDoors() {
     });
     out.push(d);
   }
-  return out.concat(extDoors());
+  return out.concat(extDoors(), [moreDoor()]);
 }
 
-// Extensions (after Search's Extensions.swift): the pinned ones beside a
-// puzzle button, which lists every one. Nothing with none installed.
+// Windows has no menu bar for Lull's commands, as the Mac does: they are
+// here, with their keys.
+function moreDoor() {
+  const d = door('\uE712', 'more', null, 'More');
+  d.addEventListener('click', () => {
+    const r = d.getBoundingClientRect();
+    const run = what => () => post({ t: 'do', what });
+    const items = [
+      ['New Tab', run('newTab'), true, null, null, 'Ctrl+T'],
+      ['New Private Tab', run('newPrivateTab'), true, null, null, 'Ctrl+Shift+N'],
+      ['Split View', run('splitView'), true, null, null, 'Ctrl+Alt+N'],
+      ['Reopen Closed Tab', run('reopen'), true, null, null, 'Ctrl+Shift+T'],
+      null,
+      ['Bookmarks', run('bookmarks'), true, null, null, 'Ctrl+Shift+O'],
+      ['Bookmark This Page', run('bookmark'), true, null, null, 'Ctrl+Shift+B'],
+      ['Switch to a Tab…', run('searchTabs'), true, null, null, 'Ctrl+K'],
+      ['Reading Mode', run('reader'), true, null, null, 'Ctrl+Shift+R'],
+    ];
+    const list = S.extensions || [];
+    if (list.length) {
+      items.push(null);
+      for (const x of list) items.push([x.name + (x.ready ? '' : ' (loading)'), extPress(x), x.ready, x.icon || 'globe', x.pinned ? 'Pinned beside the address' : null]);
+      for (const x of list) items.push([(x.pinned ? 'Unpin ' : 'Pin ') + x.name, () => post({ t: 'extPinUi', key: x.key, on: !x.pinned }), true]);
+    }
+    items.push(null, ['Find Extensions…', () => post({ t: 'extFind' }), true]);
+    if (list.length) items.push(['Manage Extensions…', () => post({ t: 'extManage' }), true]);
+    items.push(null, ['Settings', run('settings'), true, null, null, 'Ctrl+,']);
+    showMenu(r.left, r.bottom + 4, items);
+  });
+  return d;
+}
+
+// Extensions (after Search's Extensions.swift): the pinned ones get a
+// button; the More menu lists every one.
+const extPress = x => () => { if (!x.popup) { notice(`${x.name} has no button page`); return; } post({ t: 'extPress', key: x.key }); };
+
 function extDoors() {
   const list = S.extensions || [];
   if (!list.length) return [];
-  const press = x => () => { if (!x.popup) { notice(`${x.name} has no button page`); return; } post({ t: 'extPress', key: x.key }); };
   const iconOf = (x, d) => {
     if (x.icon) { const img = el('img', 'exticon'); img.src = x.icon; d.textContent = ''; d.append(img); }
     else d.textContent = (x.name || '?').charAt(0).toUpperCase();
   };
   const out = [];
   for (const x of list.filter(x => x.pinned)) {
-    const d = door('', 'ext', press(x), x.name);
+    const d = door('', 'ext', extPress(x), x.name);
     iconOf(x, d);
     d.addEventListener('contextmenu', e => {
       e.preventDefault();
@@ -153,16 +186,6 @@ function extDoors() {
     });
     out.push(d);
   }
-  const puzzle = door('\uEA86', 'puzzle', null, 'Extensions');
-  puzzle.addEventListener('click', () => {
-    const r = puzzle.getBoundingClientRect();
-    const items = list.map(x => [x.name + (x.ready ? '' : ' (loading)'), press(x), x.ready, x.icon || 'globe', x.pinned ? 'Pinned beside the address' : null]);
-    items.push(null);
-    for (const x of list) items.push([(x.pinned ? 'Unpin ' : 'Pin ') + x.name, () => post({ t: 'extPinUi', key: x.key, on: !x.pinned }), true]);
-    items.push(null, ['Find Extensions…', () => post({ t: 'extFind' }), true], ['Manage Extensions…', () => post({ t: 'extManage' }), true]);
-    showMenu(r.left, r.bottom + 4, items);
-  });
-  out.push(puzzle);
   return out;
 }
 
@@ -208,8 +231,13 @@ function capDoors() {
   ];
 }
 
+// The buttons are made again only when one of them changes: one swapped
+// for a copy between a press and its release loses the click.
 function renderHelm() {
   const doors = helmDoors();
+  const key = [sidebar(), P('sidebar.width') < 176, !!P('toolbar.left'), S.maximized, ...doors.map(d => d.outerHTML)].join('|');
+  if (key === ui.helmKey) return;
+  ui.helmKey = key;
   if (sidebar()) {
     const narrow = P('sidebar.width') < 176;
     $('.helm', col).replaceChildren(...(narrow ? [] : doors));
@@ -691,17 +719,24 @@ function renderSensor() {
 // Matches the slide-out in app.css; none when Windows' animation effects are off.
 const LEAVE_MS = matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 160;
 $('#sensor').addEventListener('pointerenter', () => { ui.slide = true; clearTimeout(ui.slideTimer); render(); });
+// Slides away once the pointer has left it, and not while a menu or the
+// address is open there; one that closes with the pointer already gone
+// starts it then (slideAwayLater).
+function slideAway(panel) {
+  if (!ui.slide || ui.overPanel || ui.menu || ui.field && ui.field.kind !== 'blank' && ui.field.kind !== 'float') return;
+  clearTimeout(ui.slideTimer);
+  ui.slideTimer = setTimeout(() => {
+    // Slide back out, then fold away.
+    panel.classList.add('leaving');
+    ui.slideTimer = setTimeout(() => { panel.classList.remove('leaving'); ui.slide = false; render(); }, LEAVE_MS);
+  }, 350);
+}
+function slideAwayLater() {
+  setTimeout(() => slideAway(sidebar() ? col : strip), 0);
+}
 for (const panel of [col, strip]) {
-  panel.addEventListener('pointerleave', () => {
-    if (!ui.slide || ui.menu || ui.field && ui.field.kind !== 'blank' && ui.field.kind !== 'float') return;
-    clearTimeout(ui.slideTimer);
-    ui.slideTimer = setTimeout(() => {
-      // Slide back out, then fold away.
-      panel.classList.add('leaving');
-      ui.slideTimer = setTimeout(() => { panel.classList.remove('leaving'); ui.slide = false; render(); }, LEAVE_MS);
-    }, 350);
-  });
-  panel.addEventListener('pointerenter', () => { clearTimeout(ui.slideTimer); panel.classList.remove('leaving'); });
+  panel.addEventListener('pointerleave', () => { ui.overPanel = false; slideAway(panel); });
+  panel.addEventListener('pointerenter', () => { ui.overPanel = true; clearTimeout(ui.slideTimer); panel.classList.remove('leaving'); });
 }
 
 // ---------------------------------------------------------------- tabs: click, drag, menu
@@ -798,7 +833,7 @@ function showMenu(x, y, items) {
   m.replaceChildren();
   for (const it of items) {
     if (!it) { m.append(el('div', 'sep')); continue; }
-    const [label, act, on, icon, tip] = it;
+    const [label, act, on, icon, tip, keys] = it;
     const mi = el('div', 'mi' + (on ? '' : ' off'));
     if (icon) {
       const g = el('span', 'mi-icon');
@@ -808,6 +843,7 @@ function showMenu(x, y, items) {
     }
     mi.append(el('span', 'mi-label', label));
     if (tip) mi.title = tip;
+    if (keys) mi.append(el('span', 'mi-keys', keys));
     mi.addEventListener('click', e => { hideMenu(); act(e); });
     m.append(mi);
   }
@@ -823,6 +859,7 @@ function hideMenu() {
   $('#menu').hidden = true;
   ui.menu = false;
   sendRegions();
+  slideAwayLater();
 }
 
 document.addEventListener('pointerdown', e => {
@@ -1172,6 +1209,7 @@ function placePop() {
 
 function closeField(refocusPage, quiet) {
   const f = ui.field;
+  slideAwayLater();
   $('#pop').hidden = true;
   $('#pop').replaceChildren();
   if (!f) return;

@@ -1,7 +1,7 @@
 //! Extensions (Milestone 6): Chrome extensions on WebView2's extension
 //! support, and Firefox add-ons converted to run there. Behaviour after
 //! Search's Extensions.swift and Crx.swift (MIT, see LICENSE-Search): the
-//! puzzle button with a list, pins beside it, a popup when one is pressed.
+//! More menu with a list, pins beside the address, a popup when one is pressed.
 //!
 //! Installed ones live in %LOCALAPPDATA%\Lull\Extensions\<key>\, listed in
 //! extensions.json. WebView2 keeps extensions per profile (store), so Lull
@@ -297,7 +297,7 @@ pub fn check(folder: &Path, firefox: bool) -> Report {
         r.works.push("Its background work".into());
     }
     if m.get("action").or(m.get("browser_action")).or(m.get("page_action")).is_some() {
-        r.limited.push("Its button: in Lull's puzzle list (pin it to keep it beside the address), its popup opens in a small window".into());
+        r.limited.push("Its button: in Lull's More menu (pin it to keep it beside the address), its popup opens in a small window".into());
     }
     if m.get("options_page").or(m.get("options_ui")).is_some() {
         r.works.push("Its options page, from Settings › Extensions".into());

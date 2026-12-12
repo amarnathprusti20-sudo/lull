@@ -206,6 +206,7 @@ body.top.compact #strip { height: 36px; }
 #menu { position: fixed; z-index: 10; min-width: 220px; padding: 5px; border-radius: 10px; background: var(--ground); border: 1px solid var(--hairline); box-shadow: 0 10px 30px rgba(0,0,0,.16); font-size: 13px; }
 #menu .mi { padding: 6px 10px; border-radius: 6px; white-space: nowrap; display: flex; align-items: center; gap: 8px; max-width: 380px; }
 #menu .mi-label { overflow: hidden; text-overflow: ellipsis; }
+#menu .mi-keys { margin-left: auto; padding-left: 24px; opacity: .55; font-size: 12px; }
 #menu .mi-icon { width: 16px; height: 16px; flex: none; display: grid; place-items: center; }
 #menu .mi-icon img { width: 16px; height: 16px; border-radius: 3px; }
 #menu .mi-icon.glyph { font: 12px var(--glyphs); color: var(--muted); }
