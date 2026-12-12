@@ -368,6 +368,12 @@ function syncRows(container, rows, before, list) {
     order.push(row);
   }
   for (const [id, row] of rows) if (!seen.has(id)) { row.remove(); rows.delete(id); }
+  // Nothing moves when the order is already right: a row or group head
+  // taken out and put back between a press and its release loses the click.
+  const mine = new Set(order);
+  const now = [...container.children].filter(c => mine.has(c));
+  if (now.length === order.length && now.every((r, i) => r === order[i])) return;
+  container.querySelectorAll(':scope > .ghead').forEach(h => h.remove());
   order.forEach((row, i) => {
     const at = container.children[i];
     if (at !== row) container.insertBefore(row, at || before || null);
@@ -398,15 +404,16 @@ function renderColumn() {
   if (P('column.newTab.hidden')) { add && add.remove(); add = null; }
   else if (!add) { add = newTabRow(); }
   const was = closingStart(list, ui.rows);
-  if (add) { add.remove(); }
-  // Keep only tab rows while syncing, then put the New tab row back.
-  list.querySelectorAll('.ghead').forEach(h => h.remove());
-  syncRows(list, ui.rows, null, S.tabs.filter(t => !t.pin));
+  // A New tab row below the tabs stays where it is: taken out and put back
+  // between a press and its release, it loses the click.
+  const below = add && !top;
+  if (add && !below) add.remove();
+  if (below && add.parentNode !== list) list.append(add);
+  syncRows(list, ui.rows, below ? add : null, S.tabs.filter(t => !t.pin));
   placeGroups(list, ui.rows);
   renderPins();
-  if (add) {
-    if (top) list.prepend(add); else list.append(add);
-  }
+  if (add && !below) list.prepend(add);
+  if (below && list.lastElementChild !== add) list.append(add);
   slideFrom(was);
 }
 
@@ -443,11 +450,10 @@ function renderStrip() {
     add = door(G.plus, 'add', () => post({ t: 'newTab' }), 'New tab');
   }
   const was = closingStart(tabs, ui.pills);
-  add.remove();
-  tabs.querySelectorAll('.ghead').forEach(h => h.remove());
-  syncRows(tabs, ui.pills, null);
+  if (add.parentNode !== tabs) tabs.append(add);
+  syncRows(tabs, ui.pills, add);
   placeGroups(tabs, ui.pills);
-  tabs.append(add);
+  if (tabs.lastElementChild !== add) tabs.append(add);
   // Fixed 186 wide; give way evenly when crowded; mark only under 104; 36 at least.
   const avail = strip.clientWidth - [...strip.children].filter(c => c !== tabs).reduce((s, c) => s + c.offsetWidth, 0) - 8 * (strip.children.length) - 30;
   const n = S.tabs.length;
@@ -1261,6 +1267,18 @@ function rect(e) {
   return { x: r.left, y: r.top, w: r.width, h: r.height };
 }
 
+// Where an element sits once its animation is over: a panel measured as it
+// starts to slide out is still off the window, and clicks on it would go to
+// the page under it.
+function restRect(e) {
+  if (!e || !e.offsetWidth || !e.offsetHeight) return null;
+  let x = 0, y = 0;
+  for (let n = e; n; n = n.offsetParent) { x += n.offsetLeft; y += n.offsetTop; }
+  return { x, y, w: e.offsetWidth, h: e.offsetHeight };
+}
+addEventListener('animationend', () => { if (S) sendRegions(); });
+addEventListener('transitionend', () => { if (S) sendRegions(); });
+
 function sendRegions() {
   if (!S) return;
   const R = { drag: [], nodrag: [], capture: [], min: null, max: null, close: null, full: false };
@@ -1278,7 +1296,7 @@ function sendRegions() {
     for (const e of ['#menu', '#chip', '#look', '#notice', '#veils', '#spacecard', '#pop', '#sensor.on', '#peek', '#pwcard']) {
       const n = $(e); if (n && !n.hidden) { const r = rect(n); if (r) R.capture.push(r); }
     }
-    if (ui.slide) { const r = rect(panel); if (r) R.capture.push(r); }
+    if (ui.slide) { const r = restRect(panel); if (r) R.capture.push(r); }
     for (const d of ui.seams || []) { const r = rect(d); if (r) R.capture.push(r); }
     R.full = ui.menu || !!(ui.field && ui.field.kind !== 'blank') || ui.renaming != null || !!ui.spaceCard || !!ui.spread || !!ui.bookmarks;
   }
@@ -1844,8 +1862,11 @@ function groupHead(g, n) {
   return h;
 }
 
+// A group's head goes before its first tab; one already there, unchanged,
+// stays (see syncRows).
 function placeGroups(container, rows) {
   const seen = new Set();
+  const keep = new Set();
   for (const t of S.tabs) {
     if (!t.group || t.pin || seen.has(t.group)) continue;
     const g = (S.groups || []).find(g => g.id === t.group);
@@ -1853,8 +1874,15 @@ function placeGroups(container, rows) {
     if (!g || !row) continue;
     seen.add(t.group);
     const n = S.tabs.filter(x => x.group === g.id).length;
-    container.insertBefore(groupHead(g, n), row);
+    const sig = JSON.stringify([g.name, g.collapsed, g.colour, g.collapsed ? n : 0]);
+    const prev = row.previousElementSibling;
+    if (prev && prev.classList.contains('ghead') && prev.dataset.group === g.id && prev.dataset.sig === sig) { keep.add(prev); continue; }
+    const h = groupHead(g, n);
+    h.dataset.sig = sig;
+    container.insertBefore(h, row);
+    keep.add(h);
   }
+  container.querySelectorAll(':scope > .ghead').forEach(h => { if (!keep.has(h)) h.remove(); });
 }
 
 function groupPicker(t, x, y) {
