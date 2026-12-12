@@ -42,17 +42,20 @@
     // One said to be the account, anywhere.
     return document.querySelector('input[autocomplete~="username" i], input[autocomplete~="email" i], input[type="email"]');
   }
-  var touched = new WeakSet(), lastPw = null, lastUser = '', asked = false;
-  function ask() {
-    if (asked) return;
-    asked = true;
-    send({ t: 'pwFocus' });
+  // Asked once for each box: a sign-in in two steps shows its password
+  // box after the account step without loading a new page, and is asked
+  // for again there.
+  var touched = new WeakSet(), lastPw = null, lastUser = '', asked = new WeakSet();
+  function ask(box) {
+    if (!box || asked.has(box)) return;
+    asked.add(box);
+    send({ t: 'pwFocus', pw: passwordBox(box) });
   }
   document.addEventListener('focusin', function (e) {
     var b = boxOf(e);
-    if (passwordBox(b)) ask();
+    if (passwordBox(b)) ask(b);
     else if (textBox(b) && /user|email|login|account/i.test((b.name || '') + ' ' + (b.id || '') + ' ' + (b.getAttribute('autocomplete') || '') + ' ' + (b.type || ''))) {
-      if (document.querySelector('input[type="password"]') || /username|email/i.test(b.getAttribute('autocomplete') || '')) ask();
+      if (document.querySelector('input[type="password"]') || /username|email/i.test(b.getAttribute('autocomplete') || '')) ask(b);
     }
   }, true);
   ['input', 'change'].forEach(function (kind) {

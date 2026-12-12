@@ -77,6 +77,15 @@ pub fn list() -> Vec<Entry> {
 
 #[cfg(test)]
 mod probe {
+    #[test]
+    #[ignore]
+    fn sites_like() {
+        let want = std::env::var("LULL_SITE").unwrap_or_default();
+        for e in super::list().into_iter().filter(|e| e.site.contains(&want)) {
+            println!("{} | account {}", e.site, if e.account.is_empty() { "(none)" } else { "set" });
+        }
+    }
+
     /// Lists this PC's saved passwords (counts only): must not crash on
     /// ones without a user name.
     #[test]

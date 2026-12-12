@@ -194,6 +194,9 @@ struct Tab {
     /// The page has a sign-in Lull has accounts for: their names, for the
     /// sign-in card. Gone with the next document.
     pw_fill: Vec<String>,
+    /// The account last filled on this tab and its site: a sign-in in two
+    /// steps (the account, then the password) offers it first on the second.
+    pw_chosen: Option<(String, String)>,
     /// A password just sent from this tab, waiting on Save, Not now or
     /// Never here: (site, account, password, an update of a kept one).
     /// In memory only.
@@ -331,6 +334,7 @@ impl Tab {
             picture: String::new(),
             icon_check: None,
             pw_fill: Vec::new(),
+            pw_chosen: None,
             pw_offer: None,
             reading: false,
             private: None,
@@ -384,6 +388,8 @@ struct Closed {
     name: Option<String>,
     icon: String,
     trail: Trail,
+    /// The tab group it was in: Ctrl+Shift+T puts it back there.
+    group: Option<String>,
 }
 
 pub struct App {
@@ -1551,8 +1557,16 @@ impl App {
         let Some(t) = self.tab(id) else { return };
         let private = t.private.is_some();
         if v["t"] == "pwFocus" {
-            let accounts: Vec<String> = crate::vault::accounts(&site).into_iter().map(|e| e.account).collect();
+            let mut accounts: Vec<String> = crate::vault::accounts(&site).into_iter().map(|e| e.account).collect();
             if let Some(t) = self.tab_mut(id) {
+                // The password step of a two-step sign-in: the account just
+                // chosen on the step before comes first.
+                if let Some((_, a)) = t.pw_chosen.as_ref().filter(|(s, _)| *s == site) {
+                    if let Some(i) = accounts.iter().position(|x| x == a) {
+                        let a = accounts.remove(i);
+                        accounts.insert(0, a);
+                    }
+                }
                 t.pw_fill = accounts;
             }
         } else {
@@ -1597,6 +1611,7 @@ impl App {
                 }
                 if let Some(tab) = self.tab_mut(id) {
                     tab.pw_fill.clear();
+                    tab.pw_chosen = Some((site_of_tab_or_empty(&tab.url), account));
                 }
             }
             "pwFillAway" => {
@@ -3296,6 +3311,7 @@ impl App {
                 name: tab.name.clone(),
                 icon: tab.icon.clone(),
                 trail: tab.trail(),
+                group: tab.group.clone(),
             });
             if self.closed.len() > MOST_CLOSED {
                 self.closed.remove(0);
@@ -3340,8 +3356,21 @@ impl App {
         t.name = c.name;
         t.icon = c.icon;
         t.carried = c.trail;
+        // Back into its group, if the group is still there; a group's tabs
+        // stay side by side, so it joins the group's run when its old place
+        // is no longer next to it.
+        let group = c.group.filter(|g| self.groups.iter().any(|x| x.id == *g));
         let at = c.index.min(self.tabs.len());
         self.tabs.insert(at, t);
+        if let Some(g) = group {
+            let beside = |i: Option<usize>| i.and_then(|i| self.tabs.get(i)).is_some_and(|x| x.group.as_deref() == Some(g.as_str()));
+            let others = self.tabs.iter().any(|x| x.id != id && x.group.as_deref() == Some(g.as_str()));
+            if !others || beside(at.checked_sub(1)) || beside(Some(at + 1)) {
+                self.tabs[at].group = Some(g);
+            } else {
+                self.join_group(id, &g);
+            }
+        }
         self.activate(id);
     }
 
@@ -5856,4 +5885,8 @@ fn ext_page(url: &str) -> bool {
         crate::routes::site_of(&lower).as_deref(),
         Some("chromewebstore.google.com" | "microsoftedge.microsoft.com" | "addons.mozilla.org")
     ) && lower.starts_with("https://")
+}
+
+fn site_of_tab_or_empty(url: &str) -> String {
+    crate::vault::site_of(url).unwrap_or_default()
 }
