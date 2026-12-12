@@ -21,10 +21,10 @@ fn for_window<T: windows::core::Interface>(_plain: fn(&HSTRING) -> windows::core
     unsafe { interop.RequestVerificationForWindowAsync::<T>(owner, why) }
 }
 
-/// Asks Windows Hello, over `owner`; the answer comes back as WM_HELLO with
-/// `ticket` in ANSWERS.
-pub fn ask(owner: HWND, why: &str, ticket: u64) {
-    let hwnd = owner.0 as isize;
+/// Asks Windows Hello, over `owner`; the answer comes back to `main` (the
+/// window whose procedure handles it) as WM_HELLO with `ticket` in ANSWERS.
+pub fn ask(owner: HWND, main: HWND, why: &str, ticket: u64) {
+    let hwnd = main.0 as isize;
     let done = move |ok: bool| {
         ANSWERS.lock().unwrap().push((ticket, ok));
         unsafe {

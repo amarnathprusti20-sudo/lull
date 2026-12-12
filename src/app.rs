@@ -46,6 +46,10 @@ const ICON_LINKS_JS: &str = "JSON.stringify([...document.querySelectorAll('link[
 /// Floating video, from Search's Float.swift (see src/page/float).
 const FLOAT_WATCH: &str = include_str!("page/float/float-watch.js");
 const FORMS: &str = include_str!("page/forms.js");
+/// The "Add to Lull" button on extension store pages.
+const STORE: &str = include_str!("page/store.js");
+/// lull://extensions: one search for Firefox Add-ons and the Chrome Web Store.
+const ADDONS: &str = include_str!("../ui/addons.html");
 const FLOAT_REAL: &str = include_str!("page/float/float-real.js");
 const FLOAT_ON: &str = include_str!("page/float/float-on.js");
 const FLOAT_OFF: &str = include_str!("page/float/float-off.js");
@@ -478,6 +482,8 @@ pub struct App {
     sync_others: Vec<String>,
     sync_last: f64,
     sync_problem: Option<String>,
+    /// Pages that asked which extensions Lull has: the store pages and lull://extensions.
+    ext_watchers: Vec<ViewId>,
     /// Extensions: Lull's list, the stores loaded this run (and a page view
     /// in each), icons as data: addresses, and Settings' line about them.
     extensions: Vec<crate::extensions::Ext>,
@@ -597,6 +603,7 @@ impl App {
             sync_others: Vec::new(),
             sync_last: 0.0,
             sync_problem: None,
+            ext_watchers: Vec::new(),
             extensions: crate::extensions::read(),
             ext_stores: Default::default(),
             ext_views: Default::default(),
@@ -1634,7 +1641,7 @@ impl App {
         self.hello_ticket += 1;
         let ticket = self.hello_ticket;
         self.hello_waiting = Some((ticket, site, account, copy));
-        crate::hello::ask(owner, "Lull wants to show a saved password", ticket);
+        crate::hello::ask(owner, self.hwnd, "Lull wants to show a saved password", ticket);
     }
 
     pub fn hello_done(&mut self) {
@@ -1828,6 +1835,13 @@ impl App {
         self.push_extensions();
     }
 
+    /// lull://extensions in a new tab in front.
+    fn ext_find(&mut self) {
+        let id = self.add_tab("lull://extensions", None, true);
+        self.activate(id);
+        self.ui_dirty = true;
+    }
+
     /// The same change in every store opened this run.
     fn ext_everywhere(&self, id: &str, enable: Option<bool>) {
         for view in self.ext_views.values() {
@@ -1934,6 +1948,7 @@ impl App {
             "link" => {
                 let Some(w) = crate::extensions::wanted(v["text"].as_str().unwrap_or("")) else {
                     self.ext_note = Some("That isn't a Chrome Web Store, Edge Add-ons or Firefox Add-ons link".into());
+                    self.ext_tell_pages(true);
                     return self.push_extensions();
                 };
                 self.ext_busy = true;
@@ -1995,9 +2010,54 @@ impl App {
         self.push_extensions();
     }
 
+    /// "Add to Lull" from lull://extensions or a store page, or a page
+    /// asking which extensions Lull has.
+    fn ext_page_message(&mut self, view: ViewId, v: &Value) {
+        if !self.ext_watchers.contains(&view) {
+            self.ext_watchers.push(view);
+        }
+        if v["t"] == "extAdd" {
+            let link = v["link"].as_str().unwrap_or("").chars().take(300).collect::<String>();
+            if crate::extensions::wanted(&link).is_none() {
+                return self.ext_tell_pages(true);
+            }
+            self.notice("Adding the extension…");
+            self.ext_install(&json!({"how": "link", "text": link}));
+        } else {
+            self.ext_tell_pages(false);
+        }
+    }
+
+    /// The store pages and lull://extensions, told what Lull has now.
+    fn ext_tell_pages(&mut self, failed: bool) {
+        let ids = |src: &str| -> Vec<String> { self.extensions.iter().filter(|e| e.source == src).filter_map(|e| e.from.clone()).collect() };
+        let msg = json!({"t": "extHave", "chrome": ids("chrome"), "firefox": ids("firefox"), "failed": failed}).to_string();
+        let mut alive = Vec::new();
+        for view in std::mem::take(&mut self.ext_watchers) {
+            if let Some(v) = self.page_view(view) {
+                let _ = v.post_json(&msg);
+                alive.push(view);
+            }
+        }
+        self.ext_watchers = alive;
+    }
+
     /// Packages fetched or read: unpacked, converted, checked and loaded.
     pub fn ext_jobs_done(&mut self) {
         let jobs: Vec<_> = std::mem::take(&mut *EXT_JOBS.lock().unwrap());
+        let had = jobs.len();
+        let before = self.extensions.len();
+        self.ext_jobs_run(jobs);
+        if had > 0 {
+            if let Some(note) = self.ext_note.clone() {
+                self.notice(&note);
+            }
+            let failed = self.extensions.len() == before && self.ext_note.as_deref().is_some_and(|n| n.starts_with("Not added"));
+            self.ext_tell_pages(failed);
+        }
+    }
+
+    fn ext_jobs_run(&mut self, jobs: Vec<ExtJob>) {
         for job in jobs {
             self.ext_busy = false;
             let (bytes, source, from) = match job {
@@ -3744,7 +3804,9 @@ impl App {
             match &e {
                 ViewEvent::Message(json) => {
                     if let Ok(v) = serde_json::from_str::<Value>(json) {
-                        if v["t"] == "pwFocus" || v["t"] == "pwSubmit" {
+                        if (v["t"] == "extAdd" || v["t"] == "extHave") && ext_page(url) {
+                            self.ext_page_message(id, &v);
+                        } else if v["t"] == "pwFocus" || v["t"] == "pwSubmit" {
                             self.password_message(id, url.clone(), &v);
                         } else if v["t"] == "pressed" {
                             if let Some(h) = v["h"].as_str().filter(|h| h.len() < 8192) {
@@ -4016,7 +4078,7 @@ impl App {
     /// What every new document runs first: the blocker's sheet and scripts,
     /// then the pointing mode and the site's hidden things.
     fn page_script(&self) -> String {
-        format!("{}\n{}\n{}\n{}", crate::shield::page_script(), self.curtain.page_script(&Default::default()), FLOAT_WATCH, if self.prefs.passwords_offer { FORMS } else { "" })
+        format!("{}\n{}\n{}\n{}", crate::shield::page_script(), self.curtain.page_script(&Default::default()), FLOAT_WATCH, if self.prefs.passwords_offer { FORMS } else { "" }) + "\n" + STORE
     }
 
     /// The page script again, into every page, for their next documents.
@@ -4037,7 +4099,9 @@ impl App {
     /// A lull:// page: lull://memory, or a page saying there is none.
     fn answer_internal(&mut self, req: crate::engine::InternalRequest) {
         let path = req.uri.trim_start_matches("lull://").trim_end_matches('/').to_ascii_lowercase();
-        if path == "memory" {
+        if path == "extensions" || path.starts_with("extensions?") {
+            self.engine.answer(req, move |_| ADDONS.to_string());
+        } else if path == "memory" {
             let counts = crate::memory::TabCounts {
                 total: self.tabs.iter().filter(|t| !t.url.is_empty()).count(),
                 awake: self.tabs.iter().filter(|t| t.view.is_some()).count(),
@@ -4972,6 +5036,7 @@ impl App {
                 "importSources" => self.push_import_sources(),
                 "extensions" => self.push_extensions(),
                 "updateCheck" => self.update_check(true),
+                "extFind" => self.ext_find(),
                 "defaultBrowser" => {
                     // Windows lets only the person choose: its Default apps page, on Lull.
                     let _ = std::process::Command::new("explorer.exe").arg("ms-settings:defaultapps?registeredAppUser=Lull").spawn();
@@ -5207,6 +5272,7 @@ impl App {
                 self.ext_message("extPin", &json!({"key": key, "on": v["on"]}));
             }
             "extManage" => self.open_settings(),
+            "extFind" => self.ext_find(),
             "bookmarks" | "bmOpen" | "bmOpenAll" | "bmTab" | "bmAdd" | "bmEdit" | "bmMove" | "bmDelete" | "bmFolder" => self.bookmark_message(t, &v),
             "spread" => {
                 self.spread = v["on"].as_bool().unwrap_or(!self.spread);
@@ -5778,4 +5844,16 @@ mod tests {
 /// How many folders deep the folder `id` goes, itself counted.
 fn subtree_height(list: &[PinFolder], id: &str) -> usize {
     1 + list.iter().filter(|f| f.parent.as_deref() == Some(id)).map(|f| subtree_height(list, &f.id)).max().unwrap_or(0)
+}
+
+/// Pages that may add extensions: lull://extensions and the stores' own.
+fn ext_page(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("lull://extensions") {
+        return true;
+    }
+    matches!(
+        crate::routes::site_of(&lower).as_deref(),
+        Some("chromewebstore.google.com" | "microsoftedge.microsoft.com" | "addons.mozilla.org")
+    ) && lower.starts_with("https://")
 }

@@ -235,6 +235,21 @@ with a DPAPI-sealed copy in %USERPROFILE%\.lull-signing on the user's PC.
 Not tested yet: a real update from a
 release, and the installer on this PC.
 
+### After Milestone 7 (2026-12-12)
+
+- Find Extensions (lull://extensions, Settings › Extensions, the puzzle
+  menu): one search for Firefox Add-ons (its public API) and the Chrome Web
+  Store. Google forbids framing its store, so Chrome results open the store
+  in the tab. Store pages (Chrome Web Store, Edge Add-ons, Firefox Add-ons)
+  get an Add to Lull button. Checked live: uBlock Origin from Firefox
+  Add-ons (converted) and Dark Reader from the Chrome Web Store both loaded
+  and ran.
+- Shield: EasyList and EasyPrivacy on by default (the user's choice; the
+  short list alone let w3schools' ads through). Costs about 9 MB in Lull's
+  own process; w3schools showed no ads after.
+- Windows Hello: its answer was posted to the Settings window, which
+  ignores it; now it goes to the main window.
+
 Later: code signing (removes the SmartScreen warning), winget and Scoop
 packages, Linux backend.
 

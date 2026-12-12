@@ -159,7 +159,7 @@ function extDoors() {
     const items = list.map(x => [x.name + (x.ready ? '' : ' (loading)'), press(x), x.ready, x.icon || 'globe', x.pinned ? 'Pinned beside the address' : null]);
     items.push(null);
     for (const x of list) items.push([(x.pinned ? 'Unpin ' : 'Pin ') + x.name, () => post({ t: 'extPinUi', key: x.key, on: !x.pinned }), true]);
-    items.push(null, ['Manage Extensions…', () => post({ t: 'extManage' }), true]);
+    items.push(null, ['Find Extensions…', () => post({ t: 'extFind' }), true], ['Manage Extensions…', () => post({ t: 'extManage' }), true]);
     showMenu(r.left, r.bottom + 4, items);
   });
   out.push(puzzle);

@@ -7,6 +7,11 @@ fn thirty() -> u32 {
     30
 }
 
+/// EasyList and EasyPrivacy: the lists uBlock Origin and Brave start with.
+fn standard_lists() -> Vec<String> {
+    vec!["https://easylist.to/easylist/easylist.txt".into(), "https://easylist.to/easylist/easyprivacy.txt".into()]
+}
+
 fn yes() -> bool {
     true
 }
@@ -127,12 +132,14 @@ pub struct Prefs {
     #[serde(rename = "shield.paused", default)]
     pub shield_paused: Vec<String>,
     /// Use my own filters: the rules typed in Settings and the lists below.
-    #[serde(rename = "shield.custom", default)]
+    /// On from the start, for the standard lists (the user's choice of
+    /// 2026-12-12: Search's short list alone let too many ads through).
+    #[serde(rename = "shield.custom", default = "yes")]
     pub shield_custom: bool,
     #[serde(rename = "shield.myFilters", default)]
     pub shield_my_filters: String,
     /// Filter subscriptions: HTTPS addresses of filter lists.
-    #[serde(rename = "shield.lists", default)]
+    #[serde(rename = "shield.lists", default = "standard_lists")]
     pub shield_lists: Vec<String>,
     /// Reading mode: light, dark or system (Search's `reader.look`).
     #[serde(rename = "reader.look", default = "system")]

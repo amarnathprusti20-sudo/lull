@@ -263,7 +263,7 @@ function extensionsGroup() {
   add.append(link, go);
   rows.push(item('Add an extension', 'Paste its page’s address from the Chrome Web Store, Edge Add-ons or Firefox Add-ons. Firefox add-ons are converted to run here', add));
   const more = el('div'); more.style.display = 'flex'; more.style.gap = '8px';
-  more.append(pill('From a File…', () => post({ t: 'extInstall', how: 'file' })), pill('Unpacked Folder…', () => post({ t: 'extInstall', how: 'folder' })));
+  more.append(pill('Find Extensions…', () => post({ t: 'extFind' })), pill('From a File…', () => post({ t: 'extInstall', how: 'file' })), pill('Unpacked Folder…', () => post({ t: 'extInstall', how: 'folder' })));
   rows.push(item('Or from your PC', 'A .crx, .zip or .xpi package, or a folder with a manifest.json (for developers: reload it with Update)', more, { sub: true }));
   if (EX.note) rows.push(item(EX.note, null, null, { sub: true }));
   rows.push(item('Extensions in every space', 'Also in spaces with their own sign-ins and in other profiles. Each of those runs its own copy, which uses more memory', toggle('extensions.everywhere')));

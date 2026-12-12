@@ -1,0 +1,144 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<title>Find Extensions</title>
+<style>
+  :root { --ink: #1d1d1f; --soft: #6e6e73; --ground: #fbfbfd; --card: #fff; --line: rgba(0,0,0,.09); --accent: #3a46a8; }
+  @media (prefers-color-scheme: dark) { :root { --ink: #f2f2f5; --soft: #a1a1a8; --ground: #17171a; --card: #222226; --line: rgba(255,255,255,.1); --accent: #9aa4ff; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; color: var(--ink); background: var(--ground); }
+  main { max-width: 860px; margin: 0 auto; padding: 48px 24px 64px; }
+  h1 { font: 600 26px "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; margin: 0 0 6px; }
+  .lede { color: var(--soft); margin: 0 0 22px; }
+  form { display: flex; gap: 8px; }
+  input[type=search] { flex: 1; font: inherit; font-size: 15px; padding: 11px 14px; border-radius: 12px; border: 1px solid var(--line); background: var(--card); color: var(--ink); outline: none; }
+  input[type=search]:focus { border-color: var(--accent); }
+  button { font: inherit; cursor: pointer; border: 1px solid var(--line); background: var(--card); color: var(--ink); border-radius: 999px; padding: 7px 14px; }
+  button.go, button.add { background: var(--accent); color: #fff; border-color: transparent; }
+  @media (prefers-color-scheme: dark) { button.go, button.add { color: #121230; } }
+  button:disabled { opacity: .55; cursor: default; }
+  .chrome { display: flex; align-items: center; gap: 14px; margin: 22px 0 8px; padding: 14px 16px; border-radius: 14px; background: var(--card); border: 1px solid var(--line); }
+  .chrome .text { flex: 1; }
+  .chrome b { display: block; }
+  .chrome span { color: var(--soft); font-size: 13px; }
+  h2 { font-size: 13px; font-weight: 600; color: var(--soft); text-transform: uppercase; letter-spacing: .04em; margin: 26px 0 10px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 10px; }
+  .card { display: flex; gap: 12px; padding: 14px; border-radius: 14px; background: var(--card); border: 1px solid var(--line); }
+  .card img { width: 40px; height: 40px; border-radius: 8px; flex: none; object-fit: contain; }
+  .card .body { flex: 1; min-width: 0; }
+  .card .name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .card .sum { color: var(--soft); font-size: 13px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; margin: 2px 0 8px; }
+  .card .row { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--soft); }
+  .card .row .grow { flex: 1; }
+  .card a { color: var(--soft); }
+  .note { color: var(--soft); padding: 18px 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Find Extensions</h1>
+  <p class="lede">Search Firefox Add-ons and the Chrome Web Store in one place. Firefox add-ons are converted to work in Lull when you add them.</p>
+  <form id="f"><input id="q" type="search" placeholder="Search extensions, like “dark mode” or “password”" autofocus autocomplete="off"><button class="go">Search</button></form>
+
+  <div class="chrome">
+    <div class="text"><b id="chromeTitle">Chrome Web Store</b><span>Opens the store here. Each extension's page gets an “Add to Lull” button.</span></div>
+    <button id="chromeGo">Open the Chrome Web Store</button>
+  </div>
+
+  <h2 id="ffTitle">Popular on Firefox Add-ons</h2>
+  <div id="list" class="grid"></div>
+  <div id="note" class="note" hidden></div>
+</main>
+<script>
+'use strict';
+const $ = s => document.querySelector(s);
+const post = m => window.chrome && chrome.webview && chrome.webview.postMessage(m);
+let have = new Set();      // Firefox slugs already in Lull
+let busy = new Set();
+let shown = [];
+
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+function count(n) { return n >= 1e6 ? (n / 1e6).toFixed(1).replace(/\.0$/, '') + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'K' : String(n); }
+function text(v) { return typeof v === 'string' ? v : v && (v['en-US'] || v['en-GB'] || v[Object.keys(v)[0]]) || ''; }
+
+function render() {
+  const list = $('#list');
+  list.replaceChildren();
+  for (const a of shown) {
+    const card = el('div', 'card');
+    const img = el('img'); img.alt = ''; img.src = a.icon_url || ''; img.onerror = () => { img.style.visibility = 'hidden'; };
+    const body = el('div', 'body');
+    body.append(el('div', 'name', text(a.name)), el('div', 'sum', text(a.summary)));
+    const row = el('div', 'row');
+    const users = a.average_daily_users ? `${count(a.average_daily_users)} users` : '';
+    const rating = a.ratings && a.ratings.count ? ` · ★ ${a.ratings.average.toFixed(1)}` : '';
+    row.append(el('span', 'grow', users + rating));
+    const more = el('a', null, 'Details'); more.href = a.url; row.append(more);
+    const added = have.has(a.slug);
+    const b = el('button', added ? '' : 'add', added ? 'Added' : busy.has(a.slug) ? 'Adding…' : 'Add to Lull');
+    b.disabled = added || busy.has(a.slug);
+    b.onclick = () => { busy.add(a.slug); render(); post({ t: 'extAdd', link: `https://addons.mozilla.org/firefox/addon/${a.slug}/` }); };
+    row.append(b);
+    body.append(row);
+    card.append(img, body);
+    list.append(card);
+  }
+}
+
+async function search(q) {
+  const note = $('#note');
+  note.hidden = true;
+  $('#ffTitle').textContent = q ? `Firefox Add-ons for “${q}”` : 'Popular on Firefox Add-ons';
+  $('#chromeTitle').textContent = q ? `Chrome Web Store results for “${q}”` : 'Chrome Web Store';
+  $('#chromeGo').textContent = q ? 'Show Chrome results' : 'Open the Chrome Web Store';
+  const url = new URL('https://addons.mozilla.org/api/v5/addons/search/');
+  url.searchParams.set('type', 'extension');
+  url.searchParams.set('app', 'firefox');
+  url.searchParams.set('page_size', '30');
+  url.searchParams.set('lang', 'en-US');
+  if (q) url.searchParams.set('q', q); else url.searchParams.set('sort', 'users');
+  try {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(r.status);
+    const data = await r.json();
+    shown = data.results || [];
+    if (!shown.length) { note.textContent = 'No Firefox add-ons found. Try the Chrome Web Store above.'; note.hidden = false; }
+  } catch (e) {
+    shown = [];
+    note.textContent = 'Firefox Add-ons didn’t answer. Check your connection and try again.';
+    note.hidden = false;
+  }
+  render();
+}
+
+$('#f').onsubmit = e => {
+  e.preventDefault();
+  const q = $('#q').value.trim();
+  history.replaceState(null, '', q ? '?q=' + encodeURIComponent(q) : location.pathname);
+  search(q);
+};
+$('#chromeGo').onclick = () => {
+  const q = $('#q').value.trim();
+  location.href = q ? 'https://chromewebstore.google.com/search/' + encodeURIComponent(q) : 'https://chromewebstore.google.com/category/extensions';
+};
+
+// Lull says which extensions it has, and how an add went.
+if (window.chrome && chrome.webview) chrome.webview.addEventListener('message', e => {
+  const m = typeof e.data === 'string' ? JSON.parse(e.data) : e.data;
+  if (m.t === 'extHave') {
+    have = new Set(m.firefox || []);
+    busy = new Set([...busy].filter(s => !have.has(s)));
+    if (m.failed) busy.clear();
+    render();
+  }
+});
+post({ t: 'extHave' });
+
+const start = new URLSearchParams(location.search).get('q') || '';
+$('#q').value = start;
+search(start);
+</script>
+</body>
+</html>
