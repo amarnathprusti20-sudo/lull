@@ -60,8 +60,11 @@ pub fn list() -> Vec<Entry> {
         }
         for i in 0..count as usize {
             let c = &**creds.add(i);
-            let name = c.TargetName.to_string().unwrap_or_default();
-            let account = c.UserName.to_string().unwrap_or_default();
+            // A password saved without a user name has no UserName at all:
+            // reading through that empty pointer is what crashed Lull.
+            let text = |p: windows::core::PWSTR| if p.is_null() { String::new() } else { p.to_string().unwrap_or_default() };
+            let name = text(c.TargetName);
+            let account = text(c.UserName);
             let Some(rest) = name.strip_prefix(PREFIX) else { continue };
             let site = rest.strip_suffix(&format!("/{account}")).unwrap_or(rest).to_string();
             out.push(Entry { site, account, written: filetime_secs(c.LastWritten) });
@@ -70,6 +73,18 @@ pub fn list() -> Vec<Entry> {
     }
     out.sort_by(|a, b| a.site.cmp(&b.site).then(a.account.cmp(&b.account)));
     out
+}
+
+#[cfg(test)]
+mod probe {
+    /// Lists this PC's saved passwords (counts only): must not crash on
+    /// ones without a user name.
+    #[test]
+    #[ignore]
+    fn list_this_pc() {
+        let all = super::list();
+        println!("{} saved, {} without a user name", all.len(), all.iter().filter(|e| e.account.is_empty()).count());
+    }
 }
 
 /// The accounts kept for a site.

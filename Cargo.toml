@@ -1,6 +1,6 @@
 [package]
 name = "lull-browser"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Lull: a small, quiet, low-RAM browser for Windows"
 license = "MIT"
