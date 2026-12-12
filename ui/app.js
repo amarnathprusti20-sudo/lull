@@ -724,14 +724,25 @@ function renderSensor() {
 
 // Matches the slide-out in app.css; none when Windows' animation effects are off.
 const LEAVE_MS = matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 160;
-$('#sensor').addEventListener('pointerenter', () => { ui.slide = true; clearTimeout(ui.slideTimer); render(); });
-// Slides away once the pointer has left it, and not while a menu or the
-// address is open there; one that closes with the pointer already gone
-// starts it then (slideAwayLater).
+$('#sensor').addEventListener('pointerenter', () => { ui.slide = true; clearTimeout(ui.slideTimer); ui.slideAway = false; render(); setTimeout(slideAwayLater, 400); });
+// Slides away once the pointer is off it, and not while a menu or the
+// address is open there. Where the pointer is comes from every move, not
+// from entering and leaving the panel: flicked in and straight out, it never
+// entered, and would never have left.
+const pointer = { x: -1, y: -1, in: false };
+addEventListener('pointermove', e => { pointer.x = e.clientX; pointer.y = e.clientY; pointer.in = true; }, true);
+function overPanel(panel) {
+  const r = restRect(panel);
+  return pointer.in && !!r && pointer.x >= r.x && pointer.x < r.x + r.w && pointer.y >= r.y && pointer.y < r.y + r.h;
+}
 function slideAway(panel) {
-  if (!ui.slide || ui.overPanel || ui.menu || ui.field && ui.field.kind !== 'blank' && ui.field.kind !== 'float') return;
+  if (!ui.slide || overPanel(panel) || ui.menu || ui.field && ui.field.kind !== 'blank' && ui.field.kind !== 'float') return;
+  if (ui.slideAway) return; // already on its way
+  ui.slideAway = true;
   clearTimeout(ui.slideTimer);
   ui.slideTimer = setTimeout(() => {
+    ui.slideAway = false;
+    if (overPanel(panel)) return;
     // Slide back out, then fold away.
     panel.classList.add('leaving');
     ui.slideTimer = setTimeout(() => { panel.classList.remove('leaving'); ui.slide = false; render(); }, LEAVE_MS);
@@ -741,9 +752,13 @@ function slideAwayLater() {
   setTimeout(() => slideAway(sidebar() ? col : strip), 0);
 }
 for (const panel of [col, strip]) {
-  panel.addEventListener('pointerleave', () => { ui.overPanel = false; slideAway(panel); });
-  panel.addEventListener('pointerenter', () => { ui.overPanel = true; clearTimeout(ui.slideTimer); panel.classList.remove('leaving'); });
+  panel.addEventListener('pointerleave', () => slideAway(panel));
+  panel.addEventListener('pointerenter', () => { clearTimeout(ui.slideTimer); ui.slideAway = false; panel.classList.remove('leaving'); });
 }
+// Off the panel anywhere else in the window, or off the UI altogether (onto
+// the page, or out of the window).
+addEventListener('pointermove', () => { if (ui.slide) { const p = sidebar() ? col : strip; if (!overPanel(p)) slideAway(p); } });
+document.documentElement.addEventListener('pointerleave', () => { pointer.in = false; slideAwayLater(); });
 
 // ---------------------------------------------------------------- tabs: click, drag, menu
 
